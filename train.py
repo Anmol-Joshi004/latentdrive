@@ -109,13 +109,18 @@ def get_or_create_latent_cache(model: LatentWorldModel, cfg: Config, device: tor
             return data["z_past"], data["z_future"]
         print("[Cache] Legacy cache detected without encoder weights. Re-extracting with deterministic seed...")
 
-    # Preserve exact encoder weights from base cache if available
-    base_cache = os.path.join(_PROJECT_ROOT, "data", "latents_cache.pt")
-    if os.path.exists(base_cache):
-        base_data = torch.load(base_cache, map_location="cpu")
-        if "encoder" in base_data:
-            model.encoder.load_state_dict(base_data["encoder"])
-            print("[Cache] Loaded matching frozen encoder weights from base cache.")
+    # If using pretrained model, model.encoder already holds the official Meta weights
+    pretrained_ckpt = os.path.join(_PROJECT_ROOT, "checkpoints", "vjepa2_1_vitb_dist_vitG_384.pt")
+    is_pretrained = os.path.exists(pretrained_ckpt)
+    if is_pretrained:
+        print("[Cache] Using official Meta V-JEPA 2 pretrained weights for latent extraction.")
+    else:
+        base_cache = os.path.join(_PROJECT_ROOT, "data", "latents_cache.pt")
+        if os.path.exists(base_cache):
+            base_data = torch.load(base_cache, map_location="cpu")
+            if "encoder" in base_data:
+                model.encoder.load_state_dict(base_data["encoder"])
+                print("[Cache] Loaded matching frozen encoder weights from base cache.")
 
     print(f"[Cache] First-time setup: Pre-extracting latents (sweeps={cfg.use_sweeps}, step={cfg.step})...")
     raw_dataset = NuScenesLatentDataset(
@@ -407,10 +412,12 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     cfg = Config()
+    pretrained_ckpt = os.path.join(_PROJECT_ROOT, "checkpoints", "vjepa2_1_vitb_dist_vitG_384.pt")
     if args.use_sweeps:
         cfg.use_sweeps = True
         cfg.step = 2
-        cfg.cache_path = os.path.join(_PROJECT_ROOT, "data", "latents_sweeps_cache.pt")
+        cache_name = "latents_pretrained_cache.pt" if os.path.exists(pretrained_ckpt) else "latents_sweeps_cache.pt"
+        cfg.cache_path = os.path.join(_PROJECT_ROOT, "data", cache_name)
         cfg.n_train_pairs = 881
         cfg.n_val_pairs = 218
         cfg.batch_size = 16  # Default to 16 for the larger dataset unless overridden

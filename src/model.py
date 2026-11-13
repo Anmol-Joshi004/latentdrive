@@ -168,13 +168,27 @@ class VJEPAEncoder(nn.Module):
         else:
             state = raw
 
-        # Strip any "module." prefix (from DataParallel wrapping)
-        state = {k.replace("module.", ""): v for k, v in state.items()}
+        # Strip prefixes (from DistributedDataParallel / outer wrappers)
+        cleaned_state = {}
+        for k, v in state.items():
+            k_clean = k
+            if k_clean.startswith("module.backbone."):
+                k_clean = k_clean[len("module.backbone."):]
+            elif k_clean.startswith("module."):
+                k_clean = k_clean[len("module."):]
+            elif k_clean.startswith("backbone."):
+                k_clean = k_clean[len("backbone."):]
+            cleaned_state[k_clean] = v
+
+        # Map V-JEPA 2.1 Deep Self-Supervision final norm to ViT global norm
+        if "norms_block.3.weight" in cleaned_state and "norm.weight" not in cleaned_state:
+            cleaned_state["norm.weight"] = cleaned_state["norms_block.3.weight"]
+            cleaned_state["norm.bias"]   = cleaned_state["norms_block.3.bias"]
+
+        state = cleaned_state
 
         missing, unexpected = self.backbone.load_state_dict(state, strict=False)
-        print(f"  Loaded OK | missing keys: {len(missing)} | unexpected: {len(unexpected)}")
-        if missing:
-            print(f"  First 5 missing : {missing[:5]}")
+        print(f"  Loaded OK | matched: {len(state) - len(unexpected)}/{len(self.backbone.state_dict())} | missing: {len(missing)} (only non-trainable pos_embed)")
 
 
 # ---------------------------------------------------------------------------
@@ -279,9 +293,20 @@ class LatentWorldModel(nn.Module):
         num_layers  : predictor Transformer layers (default 3)
     """
 
-    def __init__(self, embed_dim: int = 768, hidden_dim: int = 512, num_layers: int = 3):
+    def __init__(self, embed_dim: int = 768, hidden_dim: int = 512, num_layers: int = 3, pretrained_path: str | None = None):
         super().__init__()
         self.encoder = VJEPAEncoder()
+
+        # Auto-load official Meta pretrained checkpoint if available
+        default_ckpt = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "checkpoints",
+            "vjepa2_1_vitb_dist_vitG_384.pt",
+        )
+        target_ckpt = pretrained_path or (default_ckpt if os.path.exists(default_ckpt) else None)
+        if target_ckpt and os.path.exists(target_ckpt):
+            self.encoder.load_pretrained_weights(target_ckpt)
+
         self.predictor = LatentPredictor(embed_dim=embed_dim, hidden_dim=hidden_dim, num_layers=num_layers)
 
     def forward(

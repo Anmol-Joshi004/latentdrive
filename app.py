@@ -46,9 +46,13 @@ from src.metrics import effective_rank
 
 DATA_ROOT = os.path.join(_PROJECT_ROOT, "data", "nuscenes_mini")
 CACHE_PATH = (
-    os.path.join(_PROJECT_ROOT, "data", "latents_sweeps_cache.pt")
-    if os.path.exists(os.path.join(_PROJECT_ROOT, "data", "latents_sweeps_cache.pt"))
-    else os.path.join(_PROJECT_ROOT, "data", "latents_cache.pt")
+    os.path.join(_PROJECT_ROOT, "data", "latents_pretrained_cache.pt")
+    if os.path.exists(os.path.join(_PROJECT_ROOT, "data", "latents_pretrained_cache.pt"))
+    else (
+        os.path.join(_PROJECT_ROOT, "data", "latents_sweeps_cache.pt")
+        if os.path.exists(os.path.join(_PROJECT_ROOT, "data", "latents_sweeps_cache.pt"))
+        else os.path.join(_PROJECT_ROOT, "data", "latents_cache.pt")
+    )
 )
 CKPT_PATH = os.path.join(_PROJECT_ROOT, "results", "checkpoints", "best_model.pt")
 

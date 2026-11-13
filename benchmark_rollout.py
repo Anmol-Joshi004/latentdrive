@@ -187,9 +187,15 @@ def main():
     print(f"  Loaded predictor from epoch {ckpt['epoch']}")
 
     # Load matching frozen encoder weights from cache
-    sweeps_cache = os.path.join(_PROJECT_ROOT, "data", "latents_sweeps_cache.pt")
-    base_cache   = os.path.join(_PROJECT_ROOT, "data", "latents_cache.pt")
-    cache_to_use = sweeps_cache if os.path.exists(sweeps_cache) else base_cache
+    pretrained_cache = os.path.join(_PROJECT_ROOT, "data", "latents_pretrained_cache.pt")
+    sweeps_cache     = os.path.join(_PROJECT_ROOT, "data", "latents_sweeps_cache.pt")
+    base_cache       = os.path.join(_PROJECT_ROOT, "data", "latents_cache.pt")
+    if os.path.exists(pretrained_cache):
+        cache_to_use = pretrained_cache
+    elif os.path.exists(sweeps_cache):
+        cache_to_use = sweeps_cache
+    else:
+        cache_to_use = base_cache
     if os.path.exists(cache_to_use):
         cache_data = torch.load(cache_to_use, map_location="cpu")
         if "encoder" in cache_data:
