@@ -265,7 +265,9 @@ def main():
     dist_out = os.path.join(results_dir, "latent_distribution.png")
     traj_out = os.path.join(results_dir, "latent_pca_trajectory.png")
     ckpt_path = os.path.join(results_dir, "checkpoints", "best_model.pt")
-    cache_path = os.path.join(_PROJECT_ROOT, "data", "latents_cache.pt")
+    sweeps_cache = os.path.join(_PROJECT_ROOT, "data", "latents_sweeps_cache.pt")
+    base_cache   = os.path.join(_PROJECT_ROOT, "data", "latents_cache.pt")
+    cache_path   = sweeps_cache if os.path.exists(sweeps_cache) else base_cache
 
     print(f"\n{'='*60}")
     print("  LatentDrive — Publication Visualizations Generator")

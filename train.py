@@ -59,6 +59,7 @@ class Config:
     version       = "v1.0-mini"
     clip_len      = 8
     step          = 1
+    use_sweeps    = False
     cache_path    = os.path.join(_PROJECT_ROOT, "data", "latents_cache.pt")
     n_train_pairs = 204        # Scenes 0 to 7 (8 scenes)
     n_val_pairs   = 50         # Scenes 8 to 9 (2 unseen scenes)
@@ -108,12 +109,21 @@ def get_or_create_latent_cache(model: LatentWorldModel, cfg: Config, device: tor
             return data["z_past"], data["z_future"]
         print("[Cache] Legacy cache detected without encoder weights. Re-extracting with deterministic seed...")
 
-    print(f"[Cache] First-time setup: Pre-extracting latents from nuScenes mini clips...")
+    # Preserve exact encoder weights from base cache if available
+    base_cache = os.path.join(_PROJECT_ROOT, "data", "latents_cache.pt")
+    if os.path.exists(base_cache):
+        base_data = torch.load(base_cache, map_location="cpu")
+        if "encoder" in base_data:
+            model.encoder.load_state_dict(base_data["encoder"])
+            print("[Cache] Loaded matching frozen encoder weights from base cache.")
+
+    print(f"[Cache] First-time setup: Pre-extracting latents (sweeps={cfg.use_sweeps}, step={cfg.step})...")
     raw_dataset = NuScenesLatentDataset(
         dataroot=cfg.data_root,
         version=cfg.version,
         clip_len=cfg.clip_len,
         step=cfg.step,
+        use_sweeps=cfg.use_sweeps,
         verbose=False,
     )
     raw_loader = DataLoader(raw_dataset, batch_size=8, shuffle=False, num_workers=0, drop_last=False)
@@ -129,7 +139,7 @@ def get_or_create_latent_cache(model: LatentWorldModel, cfg: Config, device: tor
             zf = model.encoder(future)
             z_past_list.append(zp.cpu())
             z_future_list.append(zf.cpu())
-            if (i + 1) % 5 == 0 or (i + 1) == len(raw_loader):
+            if (i + 1) % 15 == 0 or (i + 1) == len(raw_loader):
                 processed = min((i + 1) * 8, len(raw_dataset))
                 print(f"    Progress: {processed}/{len(raw_dataset)} pairs encoded")
 
@@ -141,6 +151,8 @@ def get_or_create_latent_cache(model: LatentWorldModel, cfg: Config, device: tor
         "z_past": z_past,
         "z_future": z_future,
         "encoder": model.encoder.state_dict(),
+        "n_train_pairs": cfg.n_train_pairs,
+        "n_val_pairs": cfg.n_val_pairs,
     }, cfg.cache_path)
     print(f"[Cache] Saved pre-extracted latents ({z_past.shape}) & encoder to: {cfg.cache_path}\n")
     return z_past, z_future
@@ -391,9 +403,18 @@ if __name__ == "__main__":
     parser.add_argument("--epochs", type=int, default=None)
     parser.add_argument("--batch_size", type=int, default=None)
     parser.add_argument("--lr", type=float, default=None)
+    parser.add_argument("--use_sweeps", action="store_true", help="Use dense sweeps frames (1099 pairs)")
     args = parser.parse_args()
 
     cfg = Config()
+    if args.use_sweeps:
+        cfg.use_sweeps = True
+        cfg.step = 2
+        cfg.cache_path = os.path.join(_PROJECT_ROOT, "data", "latents_sweeps_cache.pt")
+        cfg.n_train_pairs = 881
+        cfg.n_val_pairs = 218
+        cfg.batch_size = 16  # Default to 16 for the larger dataset unless overridden
+
     if args.epochs     is not None: cfg.epochs     = args.epochs
     if args.batch_size is not None: cfg.batch_size = args.batch_size
     if args.lr         is not None: cfg.lr         = args.lr

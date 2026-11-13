@@ -45,7 +45,11 @@ from src.model import LatentWorldModel
 from src.metrics import effective_rank
 
 DATA_ROOT = os.path.join(_PROJECT_ROOT, "data", "nuscenes_mini")
-CACHE_PATH = os.path.join(_PROJECT_ROOT, "data", "latents_cache.pt")
+CACHE_PATH = (
+    os.path.join(_PROJECT_ROOT, "data", "latents_sweeps_cache.pt")
+    if os.path.exists(os.path.join(_PROJECT_ROOT, "data", "latents_sweeps_cache.pt"))
+    else os.path.join(_PROJECT_ROOT, "data", "latents_cache.pt")
+)
 CKPT_PATH = os.path.join(_PROJECT_ROOT, "results", "checkpoints", "best_model.pt")
 
 # Global loaded assets

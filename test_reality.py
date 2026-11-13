@@ -52,6 +52,7 @@ from src.metrics import effective_rank
 # ---------------------------------------------------------------------------
 DATA_ROOT   = os.path.join(_PROJECT_ROOT, "data", "nuscenes_mini")
 CACHE_PATH  = os.path.join(_PROJECT_ROOT, "data", "latents_cache.pt")
+SWEEPS_CACHE_PATH = os.path.join(_PROJECT_ROOT, "data", "latents_sweeps_cache.pt")
 VERSION     = "v1.0-mini"
 CLIP_LEN    = 8
 STEP        = 1
@@ -107,10 +108,14 @@ def load_model(device):
 
 def get_all_latents(model, device):
     """Load pre-cached latents or extract them once."""
-    if os.path.exists(CACHE_PATH):
-        cache = torch.load(CACHE_PATH, map_location="cpu")
+    cache_to_use = SWEEPS_CACHE_PATH if os.path.exists(SWEEPS_CACHE_PATH) else CACHE_PATH
+    if os.path.exists(cache_to_use):
+        cache = torch.load(cache_to_use, map_location="cpu")
+        if "encoder" in cache:
+            model.encoder.load_state_dict(cache["encoder"])
         z_past = cache["z_past"].to(device)
         z_future = cache["z_future"].to(device)
+        print(f"  Loaded cached latents from: {os.path.basename(cache_to_use)} ({len(z_past)} pairs)")
     else:
         dataset = NuScenesLatentDataset(
             dataroot=DATA_ROOT,

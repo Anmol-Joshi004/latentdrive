@@ -55,12 +55,14 @@ class NuScenesLatentDataset(Dataset):
         clip_len: int  = CLIP_LEN,
         step:     int  = WINDOW_STEP,
         scene_indices: list | None = None,
+        use_sweeps: bool = False,
         verbose:  bool = True,
     ):
         self.dataroot = dataroot
         self.clip_len = clip_len
         self.step     = step
         self.scene_indices = scene_indices
+        self.use_sweeps = use_sweeps
 
         # Step 1: Open nuScenes database (reads all JSON metadata)
         self.nusc = NuScenes(version=version, dataroot=dataroot, verbose=verbose)
@@ -104,22 +106,29 @@ class NuScenesLatentDataset(Dataset):
         for scene in scenes:
             paths_this_scene = []
 
-            # nuScenes stores samples as a linked list (each sample points to next)
-            sample_token = scene["first_sample_token"]
+            if self.use_sweeps:
+                # Traverse fine-grained CAM_FRONT sample_data chain (includes all intermediate sweeps)
+                first_sample = self.nusc.get("sample", scene["first_sample_token"])
+                sd_token = first_sample["data"]["CAM_FRONT"]
+                sd = self.nusc.get("sample_data", sd_token)
 
-            while sample_token:
-                sample = self.nusc.get("sample", sample_token)
+                while sd:
+                    img_path = os.path.join(self.dataroot, sd["filename"])
+                    if os.path.exists(img_path):
+                        paths_this_scene.append(img_path)
+                    sd = self.nusc.get("sample_data", sd["next"]) if sd["next"] else None
+            else:
+                # Standard keyframe traversal (samples chain @ 2 Hz)
+                sample_token = scene["first_sample_token"]
+                while sample_token:
+                    sample = self.nusc.get("sample", sample_token)
+                    cam_front_token = sample["data"]["CAM_FRONT"]
+                    cam_data = self.nusc.get("sample_data", cam_front_token)
 
-                # Get the CAM_FRONT data record for this keyframe
-                cam_front_token = sample["data"]["CAM_FRONT"]
-                cam_data        = self.nusc.get("sample_data", cam_front_token)
-
-                # Build the absolute file path to the .jpg
-                img_path = os.path.join(self.dataroot, cam_data["filename"])
-                paths_this_scene.append(img_path)
-
-                # Move to the next sample in this scene
-                sample_token = sample["next"]  # empty string "" means end of scene
+                    img_path = os.path.join(self.dataroot, cam_data["filename"])
+                    if os.path.exists(img_path):
+                        paths_this_scene.append(img_path)
+                    sample_token = sample["next"]
 
             scene_frame_paths.append(paths_this_scene)
 

@@ -187,12 +187,14 @@ def main():
     print(f"  Loaded predictor from epoch {ckpt['epoch']}")
 
     # Load matching frozen encoder weights from cache
-    cache_path = os.path.join(_PROJECT_ROOT, "data", "latents_cache.pt")
-    if os.path.exists(cache_path):
-        cache_data = torch.load(cache_path, map_location="cpu")
+    sweeps_cache = os.path.join(_PROJECT_ROOT, "data", "latents_sweeps_cache.pt")
+    base_cache   = os.path.join(_PROJECT_ROOT, "data", "latents_cache.pt")
+    cache_to_use = sweeps_cache if os.path.exists(sweeps_cache) else base_cache
+    if os.path.exists(cache_to_use):
+        cache_data = torch.load(cache_to_use, map_location="cpu")
         if "encoder" in cache_data:
             model.encoder.load_state_dict(cache_data["encoder"])
-            print("  Loaded matching frozen encoder weights from cache.")
+            print(f"  Loaded matching frozen encoder weights from {os.path.basename(cache_to_use)}.")
 
     # Load unseen validation scenes (Scenes 8 and 9)
     print("\n[1/3] Loading held-out validation scenes (Scenes 8 & 9)...")
