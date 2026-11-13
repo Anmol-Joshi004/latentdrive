@@ -54,11 +54,13 @@ class NuScenesLatentDataset(Dataset):
         version:  str  = "v1.0-mini",
         clip_len: int  = CLIP_LEN,
         step:     int  = WINDOW_STEP,
+        scene_indices: list | None = None,
         verbose:  bool = True,
     ):
         self.dataroot = dataroot
         self.clip_len = clip_len
         self.step     = step
+        self.scene_indices = scene_indices
 
         # Step 1: Open nuScenes database (reads all JSON metadata)
         self.nusc = NuScenes(version=version, dataroot=dataroot, verbose=verbose)
@@ -95,8 +97,11 @@ class NuScenesLatentDataset(Dataset):
             One inner list per scene.
         """
         scene_frame_paths = []
+        scenes = self.nusc.scene
+        if self.scene_indices is not None:
+            scenes = [scenes[i] for i in self.scene_indices]
 
-        for scene in self.nusc.scene:
+        for scene in scenes:
             paths_this_scene = []
 
             # nuScenes stores samples as a linked list (each sample points to next)

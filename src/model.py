@@ -71,8 +71,12 @@ class VJEPAEncoder(nn.Module):
     IMG_SIZE = (224, 224)
     TUBELET_SIZE = 2  # temporal patch size (2 frames merged into 1 token)
 
-    def __init__(self):
+    def __init__(self, seed: int = 42):
         super().__init__()
+
+        # Ensure deterministic frozen weights for reproducible latent representations
+        rng_state = torch.get_rng_state()
+        torch.manual_seed(seed)
 
         self.backbone = VisionTransformer(
             img_size=self.IMG_SIZE,
@@ -87,6 +91,8 @@ class VJEPAEncoder(nn.Module):
             qkv_bias=True,
             norm_layer=partial(nn.LayerNorm, eps=1e-6),
         )
+
+        torch.set_rng_state(rng_state)
 
         # Freeze ALL encoder parameters — we never train the backbone
         self._freeze()

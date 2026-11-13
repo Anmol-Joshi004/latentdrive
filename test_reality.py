@@ -92,8 +92,11 @@ def load_model(device):
         ckpt = torch.load(CKPT_PATH, map_location="cpu")
         model.predictor.load_state_dict(ckpt["predictor"])
         epoch = ckpt.get("epoch", "?")
-        cos   = ckpt.get("metrics", {}).get("cosine_sim", "?")
-        print(f"  Loaded checkpoint: epoch={epoch}, cosine_sim={cos:.4f}")
+        cos = ckpt.get("metrics", {}).get("val_cos", ckpt.get("metrics", {}).get("cosine_sim", 0.0))
+        try:
+            print(f"  Loaded checkpoint: epoch={epoch}, val_cos={float(cos):.4f}")
+        except (ValueError, TypeError):
+            print(f"  Loaded checkpoint: epoch={epoch}")
     else:
         print(f"  ⚠️  No checkpoint found at {CKPT_PATH}")
         print(f"      Running with RANDOM weights (results will be worse).")
