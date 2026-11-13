@@ -89,6 +89,10 @@ def effective_rank(z: torch.Tensor, eps: float = 1e-8) -> float:
         ≈ 1   → only 1 dimension used (collapsed)
         > 40  → target threshold for a non-degenerate model
     """
+    # Ensure input is a torch.Tensor
+    if not isinstance(z, torch.Tensor):
+        z = torch.tensor(z, dtype=torch.float32)
+
     # Centre the data
     z_centered = z - z.mean(dim=0)   # [B, D]
 
