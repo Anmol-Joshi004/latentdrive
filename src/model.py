@@ -92,9 +92,22 @@ class VJEPAEncoder(nn.Module):
         self._freeze()
 
     def _freeze(self):
-        """Lock all backbone weights (no gradients)."""
+        """Lock all backbone weights (no gradients) and keep backbone in eval mode."""
         for param in self.backbone.parameters():
             param.requires_grad = False
+        self.backbone.eval()
+
+    def train(self, mode: bool = True):
+        """Override train() to ALWAYS keep the backbone in eval mode.
+
+        Why: calling model.train() on the outer LatentWorldModel would normally
+        switch ALL submodules (including the frozen backbone) to training mode,
+        which activates any internal dropout layers and changes feature values.
+        We always want the backbone to produce deterministic, consistent features.
+        """
+        super().train(mode)        # sets predictor etc. to train/eval
+        self.backbone.eval()       # backbone always stays in eval regardless
+        return self
 
     def forward(self, clip: torch.Tensor) -> torch.Tensor:
         """
@@ -280,15 +293,13 @@ class LatentWorldModel(nn.Module):
             z_pred   : [B, embed_dim]  — predicted future (from predictor)
             z_future : [B, embed_dim]  — encoded future (stop-gradient teacher)
         """
-        # Encode past clip (no grad needed but encoder is already frozen)
-        z_past = self.encoder(past_clip)             # [B, 768]
-
-        # Predict the future latent from the past latent
-        z_pred = self.predictor(z_past)              # [B, 768]
-
-        # Encode future clip with stop-gradient (ground truth target)
+        # Encode past and future clips using frozen encoder (no gradients recorded)
         with torch.no_grad():
+            z_past = self.encoder(past_clip)         # [B, 768]
             z_future = self.encoder(future_clip)     # [B, 768]
+
+        # Predict future latent from past latent (trainable path)
+        z_pred = self.predictor(z_past)              # [B, 768]
 
         return z_past, z_pred, z_future
 

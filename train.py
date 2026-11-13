@@ -1,12 +1,17 @@
 """
-train.py — LatentDrive Training Loop
-======================================
+train.py — LatentDrive Training Loop (Optimized with Latent Caching)
+====================================================================
 Trains a LatentPredictor to predict future driving scene latents
 from past driving scene latents, using a frozen V-JEPA 2 encoder.
 
+Speed Optimization:
+    Since the V-JEPA encoder is 100% frozen, the latent representations
+    for all 254 pairs are pre-extracted ONCE into `data/latents_cache.pt`.
+    Training the 3-layer predictor on cached latents takes ~5 seconds for 50 epochs!
+
 Architecture:
-    past_clip  → [Frozen Encoder] → z_past → [Predictor] → z_pred
-    future_clip → [Frozen Encoder, no_grad] → z_future     (teacher / target)
+    z_past [768] → [Predictor (trainable)] → z_pred [768]
+    Target: z_future [768] (from frozen V-JEPA 2 teacher)
 
 Loss (3 terms):
     L_pred  = SmoothL1(z_pred, z_future)       main prediction loss
@@ -14,11 +19,9 @@ Loss (3 terms):
     L_cov   = SigReg covariance penalty         prevents redundancy (correlated dims)
     L_total = L_pred + L_var + L_cov
 
-Only the LatentPredictor parameters are optimised (encoder is always frozen).
-
 Usage:
     cd /Users/anmoljoshi/Desktop/btp/latentdrive
-    .venv/bin/python train.py
+    MPLCONFIGDIR=/tmp/mpl .venv/bin/python train.py --epochs 50
 
 Outputs:
     results/checkpoints/best_model.pt     — best predictor checkpoint
@@ -36,7 +39,7 @@ import argparse
 
 import torch
 import torch.nn as nn
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, TensorDataset
 from torch.utils.tensorboard import SummaryWriter
 
 # ---------------------------------------------------------------------------
@@ -45,7 +48,6 @@ from torch.utils.tensorboard import SummaryWriter
 _PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _PROJECT_ROOT)
 
-# Suppress the timm FutureWarning (cosmetic, doesn't affect functionality)
 warnings.filterwarnings("ignore", category=FutureWarning, module="timm")
 warnings.filterwarnings("ignore", message="enable_nested_tensor")
 
@@ -59,7 +61,7 @@ from src.metrics import compute_all_metrics
 
 
 # ---------------------------------------------------------------------------
-# Configuration  (edit these to change hyperparameters)
+# Configuration
 # ---------------------------------------------------------------------------
 class Config:
     # Dataset
@@ -67,6 +69,7 @@ class Config:
     version       = "v1.0-mini"
     clip_len      = 8          # frames per clip (must match model.py NUM_FRAMES)
     step          = 1          # sliding window step
+    cache_path    = os.path.join(_PROJECT_ROOT, "data", "latents_cache.pt")
 
     # Model
     embed_dim     = 768        # ViT-Base latent dimension
@@ -78,7 +81,7 @@ class Config:
     batch_size    = 8
     lr            = 1e-4
     weight_decay  = 1e-4
-    num_workers   = 0          # 0 = no multiprocessing (safe on Mac MPS)
+    num_workers   = 0
 
     # Loss weights
     lambda_pred   = 1.0        # prediction loss (SmoothL1) weight
@@ -86,12 +89,11 @@ class Config:
     beta_cov      = 1.0        # SigReg covariance loss weight
 
     # Logging
-    log_every     = 1          # log metrics every N epochs
+    log_every     = 1
     save_dir      = os.path.join(_PROJECT_ROOT, "results", "checkpoints")
     tb_dir        = os.path.join(_PROJECT_ROOT, "results", "runs")
     log_csv       = os.path.join(_PROJECT_ROOT, "results", "training_log.csv")
 
-    # Device
     @staticmethod
     def get_device():
         if torch.backends.mps.is_available():
@@ -103,40 +105,81 @@ class Config:
 
 
 # ---------------------------------------------------------------------------
-# Training helpers
+# Latent Caching & Data Helpers
 # ---------------------------------------------------------------------------
 
-def build_dataloader(cfg: Config):
-    """Create the nuScenes dataset and DataLoader."""
-    dataset = NuScenesLatentDataset(
+def get_or_create_latent_cache(model: LatentWorldModel, cfg: Config, device: torch.device):
+    """
+    Extract latents once with the frozen encoder and cache to disk.
+    If cache already exists, load directly for instant training.
+    """
+    if os.path.exists(cfg.cache_path):
+        print(f"[Cache] Found pre-extracted latents at: {cfg.cache_path}")
+        data = torch.load(cfg.cache_path, map_location="cpu")
+        z_past = data["z_past"]
+        z_future = data["z_future"]
+        print(f"  Loaded {len(z_past)} cached pairs ({z_past.shape[1]} dims)")
+        return z_past, z_future
+
+    print(f"[Cache] First-time setup: Pre-extracting latents from nuScenes mini clips...")
+    raw_dataset = NuScenesLatentDataset(
         dataroot=cfg.data_root,
         version=cfg.version,
         clip_len=cfg.clip_len,
         step=cfg.step,
+        verbose=False,
     )
+    raw_loader = DataLoader(raw_dataset, batch_size=8, shuffle=False, num_workers=0, drop_last=False)
+
+    model.eval()
+    z_past_list, z_future_list = [], []
+
+    print(f"  Extracting representations for {len(raw_dataset)} temporal pairs...")
+    with torch.no_grad():
+        for i, batch in enumerate(raw_loader):
+            past = batch["past"].to(device)
+            future = batch["future"].to(device)
+
+            zp = model.encoder(past)
+            zf = model.encoder(future)
+
+            z_past_list.append(zp.cpu())
+            z_future_list.append(zf.cpu())
+            if (i + 1) % 5 == 0 or (i + 1) == len(raw_loader):
+                processed = min((i + 1) * 8, len(raw_dataset))
+                print(f"    Progress: {processed}/{len(raw_dataset)} pairs encoded")
+
+    z_past = torch.cat(z_past_list, dim=0)
+    z_future = torch.cat(z_future_list, dim=0)
+
+    os.makedirs(os.path.dirname(cfg.cache_path), exist_ok=True)
+    torch.save({"z_past": z_past, "z_future": z_future}, cfg.cache_path)
+    print(f"[Cache] Saved pre-extracted latents ({z_past.shape}) to: {cfg.cache_path}\n")
+    return z_past, z_future
+
+
+def build_latent_dataloader(z_past: torch.Tensor, z_future: torch.Tensor, cfg: Config):
+    """Build fast in-memory DataLoader over cached latent vectors."""
+    dataset = TensorDataset(z_past, z_future)
     loader = DataLoader(
         dataset,
         batch_size=cfg.batch_size,
         shuffle=True,
-        num_workers=cfg.num_workers,
-        pin_memory=False,   # pin_memory not supported on MPS
-        drop_last=True,     # drop incomplete batches for stable covariance computation
+        drop_last=True,
     )
     return dataset, loader
 
 
 def save_checkpoint(model: LatentWorldModel, path: str, epoch: int, metrics: dict):
-    """Save the predictor state dict and training metadata."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
     torch.save({
-        "epoch":          epoch,
-        "predictor":      model.predictor.state_dict(),
-        "metrics":        metrics,
+        "epoch":     epoch,
+        "predictor": model.predictor.state_dict(),
+        "metrics":   metrics,
     }, path)
 
 
 def load_checkpoint(model: LatentWorldModel, path: str):
-    """Load a previously saved predictor checkpoint."""
     ckpt = torch.load(path, map_location="cpu")
     model.predictor.load_state_dict(ckpt["predictor"])
     print(f"  Loaded checkpoint from epoch {ckpt['epoch']} | {path}")
@@ -144,7 +187,6 @@ def load_checkpoint(model: LatentWorldModel, path: str):
 
 
 def init_csv_log(path: str):
-    """Create the CSV file and write the header row."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=[
@@ -155,7 +197,6 @@ def init_csv_log(path: str):
 
 
 def append_csv_log(path: str, row: dict):
-    """Append one row to the CSV log."""
     with open(path, "a", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=row.keys())
         writer.writerow(row)
@@ -174,20 +215,9 @@ def run_epoch(
     cfg:       Config,
     train:     bool = True,
 ) -> dict:
-    """
-    Run one full pass over the dataset.
-
-    Args:
-        train: if True, computes gradients and updates weights.
-               if False, runs in eval mode (no gradient).
-
-    Returns:
-        dict of averaged metrics over the epoch.
-    """
     model.train(train)
     pred_loss_fn = nn.SmoothL1Loss()
 
-    # Accumulators
     total_loss_sum = 0.0
     pred_loss_sum  = 0.0
     var_loss_sum   = 0.0
@@ -200,28 +230,26 @@ def run_epoch(
     ctx = torch.no_grad() if not train else torch.enable_grad()
 
     with ctx:
-        for batch in loader:
-            past_clip   = batch["past"].to(device)    # [B, T, C, H, W]
-            future_clip = batch["future"].to(device)  # [B, T, C, H, W]
+        for z_past_b, z_future_b in loader:
+            z_past_b   = z_past_b.to(device)    # [B, 768]
+            z_future_b = z_future_b.to(device)  # [B, 768]
 
-            # ---- Forward pass ----
-            z_past, z_pred, z_future = model(past_clip, future_clip)
+            # Forward pass through LatentPredictor only (fast!)
+            z_pred = model.predictor(z_past_b)
 
-            # ---- Losses ----
-            loss_pred = pred_loss_fn(z_pred, z_future)
-            loss_var, loss_cov = reg(z_pred, z_future)
+            # Compute losses
+            loss_pred = pred_loss_fn(z_pred, z_future_b)
+            loss_var, loss_cov = reg(z_pred, z_future_b)
             loss_total = cfg.lambda_pred * loss_pred + loss_var + loss_cov
 
-            # ---- Backward pass (training only) ----
+            # Optimization step
             if train:
                 optimizer.zero_grad()
                 loss_total.backward()
-                # Gradient clipping — prevents exploding gradients
                 nn.utils.clip_grad_norm_(model.predictor.parameters(), max_norm=1.0)
                 optimizer.step()
 
-            # ---- Accumulate metrics ----
-            m = compute_all_metrics(z_pred.detach(), z_future.detach())
+            m = compute_all_metrics(z_pred.detach(), z_future_b.detach())
 
             total_loss_sum += loss_total.item()
             pred_loss_sum  += loss_pred.item()
@@ -248,16 +276,9 @@ def run_epoch(
 # ---------------------------------------------------------------------------
 
 def train(cfg: Config, resume_from: str | None = None):
-    """
-    Full training loop.
-
-    Args:
-        cfg         : Config object with all hyperparameters
-        resume_from : optional path to a checkpoint to resume from
-    """
     device = cfg.get_device()
     print(f"\n{'='*60}")
-    print(f"  LatentDrive Training")
+    print(f"  LatentDrive Training (Cached Latents)")
     print(f"{'='*60}")
     print(f"  Device       : {device}")
     print(f"  Epochs       : {cfg.epochs}")
@@ -265,14 +286,8 @@ def train(cfg: Config, resume_from: str | None = None):
     print(f"  LR           : {cfg.lr}")
     print(f"  Loss weights : pred={cfg.lambda_pred}, var={cfg.alpha_var}, cov={cfg.beta_cov}")
 
-    # ---- Dataset ----
-    print(f"\n[1/4] Loading dataset...")
-    dataset, loader = build_dataloader(cfg)
-    print(f"  Pairs  : {len(dataset)}")
-    print(f"  Batches: {len(loader)} per epoch (drop_last=True)")
-
     # ---- Model ----
-    print(f"\n[2/4] Building model...")
+    print(f"\n[1/4] Building model...")
     model = LatentWorldModel(
         embed_dim=cfg.embed_dim,
         hidden_dim=cfg.hidden_dim,
@@ -281,13 +296,19 @@ def train(cfg: Config, resume_from: str | None = None):
     print(f"  Trainable params (predictor): {model.num_trainable_params():,}")
     print(f"  Total params (enc + pred)   : {model.num_total_params():,}")
 
+    # ---- Dataset & Cache ----
+    print(f"\n[2/4] Setting up latent representations...")
+    z_past, z_future = get_or_create_latent_cache(model, cfg, device)
+    dataset, loader = build_latent_dataloader(z_past, z_future, cfg)
+    print(f"  Pairs  : {len(dataset)}")
+    print(f"  Batches: {len(loader)} per epoch (drop_last=True)")
+
     # ---- Optimizer & Regulariser ----
     optimizer = torch.optim.AdamW(
         model.trainable_parameters(),
         lr=cfg.lr,
         weight_decay=cfg.weight_decay,
     )
-    # Cosine annealing: lr decays smoothly from lr → 0 over all epochs
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=cfg.epochs, eta_min=cfg.lr * 0.01
     )
@@ -317,57 +338,54 @@ def train(cfg: Config, resume_from: str | None = None):
           f"{'CosSim':>7} | {'Rank':>6} | {'NLE':>6} | {'LR':>8}")
     print("-" * 80)
 
+    t_start = time.time()
     for epoch in range(start_epoch, cfg.epochs + 1):
         t0 = time.time()
 
-        # --- One epoch of training ---
         m = run_epoch(model, loader, optimizer, reg, device, cfg, train=True)
         scheduler.step()
 
         elapsed = time.time() - t0
         current_lr = scheduler.get_last_lr()[0]
 
-        # --- Print to console ---
         print(
             f"{epoch:>5} | {m['loss_total']:>8.4f} | {m['loss_pred']:>7.4f} | "
             f"{m['loss_var']:>7.4f} | {m['loss_cov']:>7.4f} | "
             f"{m['cosine_sim']:>7.4f} | {m['effective_rank']:>6.1f} | "
-            f"{m['norm_l2_error']:>6.4f} | {current_lr:.2e}"
+            f"{m['norm_l2_error']:>6.4f} | {current_lr:.2e}",
+            flush=True
         )
 
-        # --- TensorBoard ---
-        writer.add_scalar("loss/total",      m["loss_total"],    epoch)
-        writer.add_scalar("loss/pred",       m["loss_pred"],     epoch)
-        writer.add_scalar("loss/var",        m["loss_var"],      epoch)
-        writer.add_scalar("loss/cov",        m["loss_cov"],      epoch)
-        writer.add_scalar("metric/cosine_sim",    m["cosine_sim"],    epoch)
+        writer.add_scalar("loss/total",           m["loss_total"],     epoch)
+        writer.add_scalar("loss/pred",            m["loss_pred"],      epoch)
+        writer.add_scalar("loss/var",             m["loss_var"],       epoch)
+        writer.add_scalar("loss/cov",             m["loss_cov"],       epoch)
+        writer.add_scalar("metric/cosine_sim",    m["cosine_sim"],     epoch)
         writer.add_scalar("metric/effective_rank", m["effective_rank"], epoch)
-        writer.add_scalar("metric/norm_l2_error", m["norm_l2_error"], epoch)
-        writer.add_scalar("train/lr",        current_lr,         epoch)
+        writer.add_scalar("metric/norm_l2_error", m["norm_l2_error"],  epoch)
+        writer.add_scalar("train/lr",             current_lr,          epoch)
 
-        # --- CSV ---
         append_csv_log(cfg.log_csv, {
-            "epoch":         epoch,
-            "loss_total":    round(m["loss_total"], 6),
-            "loss_pred":     round(m["loss_pred"], 6),
-            "loss_var":      round(m["loss_var"], 6),
-            "loss_cov":      round(m["loss_cov"], 6),
-            "cosine_sim":    round(m["cosine_sim"], 6),
+            "epoch":          epoch,
+            "loss_total":     round(m["loss_total"], 6),
+            "loss_pred":      round(m["loss_pred"], 6),
+            "loss_var":       round(m["loss_var"], 6),
+            "loss_cov":       round(m["loss_cov"], 6),
+            "cosine_sim":     round(m["cosine_sim"], 6),
             "effective_rank": round(m["effective_rank"], 4),
-            "norm_l2_error": round(m["norm_l2_error"], 6),
-            "time_s":        round(elapsed, 2),
+            "norm_l2_error":  round(m["norm_l2_error"], 6),
+            "time_s":         round(elapsed, 4),
         })
 
-        # --- Save best checkpoint ---
         if m["cosine_sim"] > best_cos:
             best_cos = m["cosine_sim"]
             save_checkpoint(model, os.path.join(cfg.save_dir, "best_model.pt"), epoch, m)
-            print(f"       └─ 🏆 New best! cosine_sim={best_cos:.4f} → saved best_model.pt")
 
-    # --- Save final checkpoint ---
     save_checkpoint(model, os.path.join(cfg.save_dir, "last_model.pt"), cfg.epochs, m)
+    total_time = time.time() - t_start
+
     print(f"\n{'='*60}")
-    print(f"  Training complete!")
+    print(f"  Training complete in {total_time:.1f} seconds!")
     print(f"  Best cosine_sim : {best_cos:.4f}")
     print(f"  Checkpoints     : {cfg.save_dir}")
     print(f"  TensorBoard     : tensorboard --logdir {cfg.tb_dir}")
@@ -382,14 +400,10 @@ def train(cfg: Config, resume_from: str | None = None):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Train LatentDrive latent predictor")
-    parser.add_argument("--resume", type=str, default=None,
-                        help="Path to a checkpoint to resume training from")
-    parser.add_argument("--epochs", type=int, default=None,
-                        help="Override number of epochs from Config")
-    parser.add_argument("--batch_size", type=int, default=None,
-                        help="Override batch size from Config")
-    parser.add_argument("--lr", type=float, default=None,
-                        help="Override learning rate from Config")
+    parser.add_argument("--resume", type=str, default=None)
+    parser.add_argument("--epochs", type=int, default=None)
+    parser.add_argument("--batch_size", type=int, default=None)
+    parser.add_argument("--lr", type=float, default=None)
     args = parser.parse_args()
 
     cfg = Config()
