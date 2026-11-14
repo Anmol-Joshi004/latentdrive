@@ -144,22 +144,91 @@ def normalized_l2_error(z_pred: torch.Tensor, z_future: torch.Tensor, eps: float
 
 
 # ---------------------------------------------------------------------------
-# Convenience: compute all three metrics in one call
+# 4. Centered Cosine Similarity (Pearson Correlation)
 # ---------------------------------------------------------------------------
 @torch.no_grad()
-def compute_all_metrics(z_pred: torch.Tensor, z_future: torch.Tensor) -> dict:
+def centered_cosine_similarity(z_pred: torch.Tensor, z_future: torch.Tensor, mu: torch.Tensor | None = None) -> float:
     """
-    Compute all three metrics in one call.
+    Computes Centered Cosine Similarity (Pearson Correlation) by subtracting
+    the dataset background centroid mu before taking the dot product.
+
+    This eliminates the representation anisotropy ('cone effect') where all natural
+    driving frames share a large constant mean vector.
+
+    Args:
+        z_pred   : [B, D]  — predicted future latent
+        z_future : [B, D]  — ground-truth future latent
+        mu       : [1, D] or [D] (optional) — precomputed dataset centroid.
+                   If None, computes batch mean of z_future.
+
+    Returns:
+        float in [-1.0, 1.0]
+        1.0  → perfect dynamic alignment
+        0.0  → random motion (completely independent of true future)
+        -1.0 → exact opposite direction
+    """
+    if mu is None:
+        mu = z_future.mean(dim=0, keepdim=True)
+    elif mu.dim() == 1:
+        mu = mu.unsqueeze(0)
+
+    u = z_pred - mu
+    v = z_future - mu
+    return F.cosine_similarity(u, v, dim=1).mean().item()
+
+
+# ---------------------------------------------------------------------------
+# 5. R^2 Variance Explained (Coefficient of Determination)
+# ---------------------------------------------------------------------------
+@torch.no_grad()
+def r2_score_latent(z_pred: torch.Tensor, z_future: torch.Tensor, mu: torch.Tensor | None = None, eps: float = 1e-8) -> float:
+    """
+    Computes R^2 (Coefficient of Determination / Variance Explained) across
+    all latent dimensions relative to the dataset mean.
+
+    R^2 = 1 - (sum ||z_future - z_pred||^2) / (sum ||z_future - mu||^2)
+
+    Properties:
+        1.0  → perfect prediction (0 residual error)
+        0.0  → performs exactly identically to predicting the constant mean (dumb baseline)
+        < 0  → performs worse than predicting the constant mean
 
     Args:
         z_pred   : [B, D]
         z_future : [B, D]
+        mu       : [1, D] (optional) dataset centroid
+    """
+    if mu is None:
+        mu = z_future.mean(dim=0, keepdim=True)
+    elif mu.dim() == 1:
+        mu = mu.unsqueeze(0)
+
+    ss_res = torch.sum((z_future - z_pred) ** 2)
+    ss_tot = torch.sum((z_future - mu) ** 2) + eps
+    r2 = 1.0 - (ss_res / ss_tot)
+    return r2.item()
+
+
+# ---------------------------------------------------------------------------
+# Convenience: compute all metrics in one call
+# ---------------------------------------------------------------------------
+@torch.no_grad()
+def compute_all_metrics(z_pred: torch.Tensor, z_future: torch.Tensor, mu: torch.Tensor | None = None) -> dict:
+    """
+    Compute all evaluation metrics in one call.
+
+    Args:
+        z_pred   : [B, D]
+        z_future : [B, D]
+        mu       : [1, D] (optional) dataset centroid for centered evaluation
 
     Returns:
-        dict with keys: 'cosine_sim', 'effective_rank', 'norm_l2_error'
+        dict with keys: 'cosine_sim', 'centered_cos', 'r2_score', 'effective_rank', 'norm_l2_error'
     """
     return {
         "cosine_sim":     cosine_similarity(z_pred, z_future),
+        "centered_cos":   centered_cosine_similarity(z_pred, z_future, mu=mu),
+        "r2_score":       r2_score_latent(z_pred, z_future, mu=mu),
         "effective_rank": effective_rank(z_pred),
         "norm_l2_error":  normalized_l2_error(z_pred, z_future),
     }

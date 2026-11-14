@@ -194,15 +194,15 @@ python visualize_results.py
 ## Technical Details
 
 ### Representation Encoder
-* **Backbone**: Vision Transformer Base (`vit_base_patch16_224`)
-* **Input Resolution**: $224 \times 224 \times 3$, 8 frames per clip (sampled at 2 Hz)
+* **Backbone**: Meta V-JEPA 2.1 ViT-Base (`vjepa2_1_vitb_dist_vitG_384.pt`, 80M params)
+* **Input Resolution**: $384 \times 384 \times 3$, 8 frames per clip (sampled at 2 Hz)
 * **Embedding Dimension**: 768
 * **Encoder Status**: Frozen (`eval()` mode with `torch.no_grad()`)
 
 ### Predictor Architecture
-* **Type**: Causal Transformer Encoder
+* **Type**: Transformer Latent Predictor
 * **Layers**: 3 TransformerEncoderLayer blocks (Pre-LN)
-* **Attention Heads**: 8
+* **Attention Heads**: 4
 * **Hidden Dimension**: 512
 * **Feedforward Dimension**: 2048
 * **Parameter Count**: 10.2M trainable parameters

@@ -18,9 +18,9 @@ Teacher-student setup
 
 Input / Output shapes (all using B = batch size, D = latent dim)
 -----------------------------------------------------------------
-  clip tensor   : [B, T, C, H, W]  = [B, 8, 3, 224, 224]
-  after reshape : [B, C, T, H, W]  = [B, 3, 8, 224, 224]  (ViT wants channel-first)
-  ViT tokens    : [B, N, D]        where N = (8/2)×(224/16)×(224/16) = 784, D = 768
+  clip tensor   : [B, T, C, H, W]  = [B, 8, 3, 384, 384]
+  after reshape : [B, C, T, H, W]  = [B, 3, 8, 384, 384]  (ViT wants channel-first)
+  ViT tokens    : [B, N, D]        where N = (8/2)×(384/16)×(384/16) = 2304, D = 768
   after mean-pool: [B, D]          = [B, 768]
   predictor out : [B, D]           = [B, 768]
 """
@@ -50,15 +50,11 @@ from src.models.vision_transformer import VisionTransformer  # noqa: E402
 # ---------------------------------------------------------------------------
 class VJEPAEncoder(nn.Module):
     """
-    Wraps the V-JEPA 2 VisionTransformer.
+    Wraps Meta's official V-JEPA 2 VisionTransformer (ViT-Base).
 
     Architecture: ViT-Base (embed_dim=768, depth=12, heads=12)
-    — same dimensions as the original JEPA paper's base model.
-    — Smaller and faster than ViT-Large, perfect for mini dataset.
-
-    Weights:
-      - By default: random (untrained). The pipeline will still run correctly.
-      - To use pretrained weights: call load_pretrained_weights(ckpt_path).
+    Weights: Strictly Meta's official pretrained checkpoint.
+             Random / untrained weights are permanently disabled.
 
     Forward:
       input  → [B, T, C, H, W]  (our dataset format)
@@ -68,15 +64,11 @@ class VJEPAEncoder(nn.Module):
     EMBED_DIM = 768  # ViT-Base hidden size
     NUM_FRAMES = 8   # clip length used in dataset.py
     PATCH_SIZE = 16
-    IMG_SIZE = (224, 224)
+    IMG_SIZE = (384, 384)
     TUBELET_SIZE = 2  # temporal patch size (2 frames merged into 1 token)
 
-    def __init__(self, seed: int = 42):
+    def __init__(self, ckpt_path: str | None = None):
         super().__init__()
-
-        # Ensure deterministic frozen weights for reproducible latent representations
-        rng_state = torch.get_rng_state()
-        torch.manual_seed(seed)
 
         self.backbone = VisionTransformer(
             img_size=self.IMG_SIZE,
@@ -92,9 +84,23 @@ class VJEPAEncoder(nn.Module):
             norm_layer=partial(nn.LayerNorm, eps=1e-6),
         )
 
-        torch.set_rng_state(rng_state)
+        # Enforce official Meta pretrained checkpoint
+        default_ckpt = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "checkpoints",
+            "vjepa2_1_vitb_dist_vitG_384.pt",
+        )
+        target_ckpt = ckpt_path or default_ckpt
 
-        # Freeze ALL encoder parameters — we never train the backbone
+        if not os.path.exists(target_ckpt):
+            raise FileNotFoundError(
+                f"[VJEPAEncoder] CRITICAL: Official Meta V-JEPA 2 checkpoint not found at: {target_ckpt}\n"
+                f"Random weights are disallowed. Please ensure vjepa2_1_vitb_dist_vitG_384.pt is present."
+            )
+
+        self.load_pretrained_weights(target_ckpt)
+
+        # Freeze ALL encoder parameters — the representation backbone is strictly frozen
         self._freeze()
 
     def _freeze(self):
@@ -293,20 +299,9 @@ class LatentWorldModel(nn.Module):
         num_layers  : predictor Transformer layers (default 3)
     """
 
-    def __init__(self, embed_dim: int = 768, hidden_dim: int = 512, num_layers: int = 3, pretrained_path: str | None = None):
+    def __init__(self, embed_dim: int = 768, hidden_dim: int = 512, num_layers: int = 3, encoder_ckpt: str | None = None):
         super().__init__()
-        self.encoder = VJEPAEncoder()
-
-        # Auto-load official Meta pretrained checkpoint if available
-        default_ckpt = os.path.join(
-            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-            "checkpoints",
-            "vjepa2_1_vitb_dist_vitG_384.pt",
-        )
-        target_ckpt = pretrained_path or (default_ckpt if os.path.exists(default_ckpt) else None)
-        if target_ckpt and os.path.exists(target_ckpt):
-            self.encoder.load_pretrained_weights(target_ckpt)
-
+        self.encoder = VJEPAEncoder(ckpt_path=encoder_ckpt)
         self.predictor = LatentPredictor(embed_dim=embed_dim, hidden_dim=hidden_dim, num_layers=num_layers)
 
     def forward(
@@ -369,8 +364,8 @@ if __name__ == "__main__":
     print(f"\nTotal parameters   : {model.num_total_params():,}")
     print(f"Trainable (predictor): {model.num_trainable_params():,}")
 
-    # Dummy batch: 2 clips, 8 frames, 3 channels, 224×224
-    B, T, C, H, W = 2, 8, 3, 224, 224
+    # Dummy batch: 2 clips, 8 frames, 3 channels, 384×384
+    B, T, C, H, W = 2, 8, 3, 384, 384
     past   = torch.randn(B, T, C, H, W, device=device)
     future = torch.randn(B, T, C, H, W, device=device)
 
