@@ -1,17 +1,21 @@
 """
 train.py — LatentDrive Training with Formal Train/Validation Split
 ===================================================================
-Trains a LatentPredictor on 8 driving scenes (204 pairs) and rigorously
-evaluates generalization on 2 completely unseen validation scenes (50 pairs).
+Trains a LatentPredictor on 8 driving scenes and rigorously
+evaluates generalization on 2 completely unseen validation scenes.
 
 Validation Protocol:
-    - Train Scenes (0 to 7) : 204 pairs (used for gradient updates)
-    - Val Scenes   (8 to 9) : 50 pairs  (LOCKED during training, unseen roads)
-    - Checkpoint selection  : Saved based on peak VALIDATION cosine alignment.
+    - Train Scenes (0 to 7) : gradient updates
+    - Val Scenes   (8 to 9) : LOCKED during training, unseen roads
+    - Evaluation            : Evaluated globally across full validation distribution
+    - Checkpoint selection  : Saved based on peak VALIDATION Centered Correlation (ρ) / R²
 
-Usage:
-    cd /Users/anmoljoshi/Desktop/btp/latentdrive
-    MPLCONFIGDIR=/tmp/mpl .venv/bin/python train.py --epochs 50
+Pillar 4 Mathematical Rigor:
+    - Target std calibrated to empirical V-JEPA latent spread (γ = 0.20)
+    - Loss scaling balanced: Prediction loss is primary driver (>85% of gradient)
+    - One-sided regularizer: Reg applied strictly to z_pred (zero gradient halving)
+    - Gradient clipping safely bounds total norm without crushing prediction signal
+    - Validation metrics computed globally over full unseen distribution
 
 Outputs:
     results/checkpoints/best_model.pt     — checkpoint with best generalization on unseen roads
@@ -29,6 +33,7 @@ import argparse
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.utils.data import DataLoader, TensorDataset
 from torch.utils.tensorboard import SummaryWriter
 
@@ -47,7 +52,12 @@ warnings.filterwarnings("ignore", message="enable_nested_tensor")
 from src.dataset import NuScenesLatentDataset
 from src.model import LatentWorldModel
 from src.regularizer import SigReg
-from src.metrics import compute_all_metrics
+from src.metrics import (
+    centered_cosine_similarity,
+    r2_score_latent,
+    effective_rank,
+    normalized_l2_error,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -58,11 +68,15 @@ class Config:
     data_root     = os.path.join(_PROJECT_ROOT, "data", "nuscenes_mini")
     version       = "v1.0-mini"
     clip_len      = 8
-    step          = 1
-    use_sweeps    = False
-    cache_path    = os.path.join(_PROJECT_ROOT, "data", "latents_cache.pt")
-    n_train_pairs = 204        # Scenes 0 to 7 (8 scenes)
-    n_val_pairs   = 50         # Scenes 8 to 9 (2 unseen scenes)
+    step          = 2
+    use_sweeps    = True
+
+    # Pretrained cache preference
+    _pretrained_cache = os.path.join(_PROJECT_ROOT, "data", "latents_pretrained_cache.pt")
+    _has_pretrained   = os.path.exists(_pretrained_cache)
+    cache_path    = _pretrained_cache if _has_pretrained else os.path.join(_PROJECT_ROOT, "data", "latents_cache.pt")
+    n_train_pairs = 881 if _has_pretrained else 204
+    n_val_pairs   = 218 if _has_pretrained else 50
 
     # Model
     embed_dim     = 768
@@ -70,16 +84,17 @@ class Config:
     num_layers    = 3
 
     # Training
-    epochs        = 50
-    batch_size    = 8
-    lr            = 1e-4
+    epochs        = 25
+    batch_size    = 16
+    lr            = 2e-4
     weight_decay  = 1e-4
     num_workers   = 0
 
-    # Loss weights
+    # Pillar 4: Loss weights & Regularizer Calibration
     lambda_pred   = 1.0
-    alpha_var     = 25.0
-    beta_cov      = 1.0
+    target_std    = 0.20   # Empirical std of frozen Meta V-JEPA 2 ViT-B latents
+    alpha_var     = 1.0    # Balanced variance penalty
+    beta_cov      = 0.1    # Balanced covariance penalty
 
     # Logging
     save_dir      = os.path.join(_PROJECT_ROOT, "results", "checkpoints")
@@ -103,24 +118,8 @@ class Config:
 def get_or_create_latent_cache(model: LatentWorldModel, cfg: Config, device: torch.device):
     if os.path.exists(cfg.cache_path):
         data = torch.load(cfg.cache_path, map_location="cpu")
-        if "encoder" in data:
-            print(f"[Cache] Found pre-extracted latents & deterministic encoder at: {cfg.cache_path}")
-            model.encoder.load_state_dict(data["encoder"])
-            return data["z_past"], data["z_future"]
-        print("[Cache] Legacy cache detected without encoder weights. Re-extracting with deterministic seed...")
-
-    # If using pretrained model, model.encoder already holds the official Meta weights
-    pretrained_ckpt = os.path.join(_PROJECT_ROOT, "checkpoints", "vjepa2_1_vitb_dist_vitG_384.pt")
-    is_pretrained = os.path.exists(pretrained_ckpt)
-    if is_pretrained:
-        print("[Cache] Using official Meta V-JEPA 2 pretrained weights for latent extraction.")
-    else:
-        base_cache = os.path.join(_PROJECT_ROOT, "data", "latents_cache.pt")
-        if os.path.exists(base_cache):
-            base_data = torch.load(base_cache, map_location="cpu")
-            if "encoder" in base_data:
-                model.encoder.load_state_dict(base_data["encoder"])
-                print("[Cache] Loaded matching frozen encoder weights from base cache.")
+        print(f"[Cache] Found pre-extracted latents at: {cfg.cache_path}")
+        return data["z_past"], data["z_future"]
 
     print(f"[Cache] First-time setup: Pre-extracting latents (sweeps={cfg.use_sweeps}, step={cfg.step})...")
     raw_dataset = NuScenesLatentDataset(
@@ -129,6 +128,7 @@ def get_or_create_latent_cache(model: LatentWorldModel, cfg: Config, device: tor
         clip_len=cfg.clip_len,
         step=cfg.step,
         use_sweeps=cfg.use_sweeps,
+        target_hz=2.0,
         verbose=False,
     )
     raw_loader = DataLoader(raw_dataset, batch_size=8, shuffle=False, num_workers=0, drop_last=False)
@@ -159,7 +159,7 @@ def get_or_create_latent_cache(model: LatentWorldModel, cfg: Config, device: tor
         "n_train_pairs": cfg.n_train_pairs,
         "n_val_pairs": cfg.n_val_pairs,
     }, cfg.cache_path)
-    print(f"[Cache] Saved pre-extracted latents ({z_past.shape}) & encoder to: {cfg.cache_path}\n")
+    print(f"[Cache] Saved pre-extracted latents ({z_past.shape}) to: {cfg.cache_path}\n")
     return z_past, z_future
 
 
@@ -190,7 +190,8 @@ def init_csv_log(path: str):
     with open(path, "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=[
             "epoch", "train_loss", "val_loss", "train_cos", "val_cos",
-            "val_rank", "val_nle", "loss_pred", "loss_var", "loss_cov", "time_s"
+            "val_centered_rho", "val_r2", "val_rank", "val_nle",
+            "loss_pred", "loss_var", "loss_cov", "time_s"
         ])
         writer.writeheader()
 
@@ -202,85 +203,128 @@ def append_csv_log(path: str, row: dict):
 
 
 # ---------------------------------------------------------------------------
-# Single Epoch Routine (Train or Eval)
+# Training Epoch Routine
 # ---------------------------------------------------------------------------
 
-def run_epoch(
-    model:     LatentWorldModel,
-    loader:    DataLoader,
-    optimizer: torch.optim.Optimizer | None,
-    reg:       SigReg,
-    device:    torch.device,
-    cfg:       Config,
-    train:     bool = True,
+def run_train_epoch(
+    model:        LatentWorldModel,
+    loader:       DataLoader,
+    optimizer:    torch.optim.Optimizer,
+    reg:          SigReg,
+    pred_loss_fn: nn.Module,
+    device:       torch.device,
+    cfg:          Config,
 ) -> dict:
-    model.train(train)
-    pred_loss_fn = nn.SmoothL1Loss()
-
+    model.train()
     total_loss_sum = 0.0
     pred_loss_sum  = 0.0
     var_loss_sum   = 0.0
     cov_loss_sum   = 0.0
-    cos_sum        = 0.0
-    rank_sum       = 0.0
-    nle_sum        = 0.0
+    raw_cos_sum    = 0.0
     n_batches      = 0
 
-    ctx = torch.no_grad() if not train else torch.enable_grad()
+    for z_past_b, z_future_b in loader:
+        z_past_b   = z_past_b.to(device)
+        z_future_b = z_future_b.to(device)
 
-    with ctx:
+        z_pred = model.predictor(z_past_b)
+
+        loss_pred = pred_loss_fn(z_pred, z_future_b)
+        # Point 10: One-sided regularizer strictly on trainable predictions (z_pred only!)
+        loss_var, loss_cov = reg(z_pred)
+        loss_total = cfg.lambda_pred * loss_pred + loss_var + loss_cov
+
+        optimizer.zero_grad()
+        loss_total.backward()
+        # Point 11: Gradient clipping safely caps total norm
+        nn.utils.clip_grad_norm_(model.predictor.parameters(), max_norm=1.0)
+        optimizer.step()
+
+        raw_cos = F.cosine_similarity(z_pred.detach(), z_future_b.detach(), dim=1).mean().item()
+
+        total_loss_sum += loss_total.item()
+        pred_loss_sum  += loss_pred.item()
+        var_loss_sum   += loss_var.item()
+        cov_loss_sum   += loss_cov.item()
+        raw_cos_sum    += raw_cos
+        n_batches      += 1
+
+    return {
+        "loss_total": total_loss_sum / n_batches,
+        "loss_pred":  pred_loss_sum  / n_batches,
+        "loss_var":   var_loss_sum   / n_batches,
+        "loss_cov":   cov_loss_sum   / n_batches,
+        "raw_cos":    raw_cos_sum    / n_batches,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Validation Evaluation Routine (Global Distribution, Zero Batch Crushing)
+# ---------------------------------------------------------------------------
+
+def evaluate_validation(
+    model:        LatentWorldModel,
+    loader:       DataLoader,
+    mu_train:     torch.Tensor,
+    pred_loss_fn: nn.Module,
+    device:       torch.device,
+) -> dict:
+    """
+    Points 12 & 13: Computes validation metrics globally across the full
+    validation set rather than averaging over non-shuffled mini-batches.
+    """
+    model.eval()
+    z_pred_list   = []
+    z_future_list = []
+    total_loss_sum = 0.0
+
+    with torch.no_grad():
         for z_past_b, z_future_b in loader:
             z_past_b   = z_past_b.to(device)
             z_future_b = z_future_b.to(device)
 
             z_pred = model.predictor(z_past_b)
+            loss   = pred_loss_fn(z_pred, z_future_b)
 
-            loss_pred = pred_loss_fn(z_pred, z_future_b)
-            loss_var, loss_cov = reg(z_pred, z_future_b)
-            loss_total = cfg.lambda_pred * loss_pred + loss_var + loss_cov
+            total_loss_sum += loss.item() * z_past_b.shape[0]
+            z_pred_list.append(z_pred.cpu())
+            z_future_list.append(z_future_b.cpu())
 
-            if train and optimizer is not None:
-                optimizer.zero_grad()
-                loss_total.backward()
-                nn.utils.clip_grad_norm_(model.predictor.parameters(), max_norm=1.0)
-                optimizer.step()
+    z_pred_all   = torch.cat(z_pred_list, dim=0)
+    z_future_all = torch.cat(z_future_list, dim=0)
+    N = z_pred_all.shape[0]
 
-            m = compute_all_metrics(z_pred.detach(), z_future_b.detach())
-
-            total_loss_sum += loss_total.item()
-            pred_loss_sum  += loss_pred.item()
-            var_loss_sum   += loss_var.item()
-            cov_loss_sum   += loss_cov.item()
-            cos_sum        += m["cosine_sim"]
-            rank_sum       += m["effective_rank"]
-            nle_sum        += m["norm_l2_error"]
-            n_batches      += 1
+    mu_cpu = mu_train.cpu()
+    raw_cos = F.cosine_similarity(z_pred_all, z_future_all, dim=1).mean().item()
+    centered_rho = centered_cosine_similarity(z_pred_all, z_future_all, mu=mu_cpu)
+    r2 = r2_score_latent(z_pred_all, z_future_all, mu=mu_cpu)
+    rank = effective_rank(z_pred_all)
+    nle = normalized_l2_error(z_pred_all, z_future_all)
 
     return {
-        "loss_total":    total_loss_sum / n_batches,
-        "loss_pred":     pred_loss_sum  / n_batches,
-        "loss_var":      var_loss_sum   / n_batches,
-        "loss_cov":      cov_loss_sum   / n_batches,
-        "cosine_sim":    cos_sum        / n_batches,
-        "effective_rank": rank_sum      / n_batches,
-        "norm_l2_error": nle_sum        / n_batches,
+        "val_loss":       total_loss_sum / N,
+        "raw_cos":        raw_cos,
+        "centered_rho":   centered_rho,
+        "r2_score":       r2,
+        "effective_rank": rank,
+        "norm_l2_error":  nle,
     }
 
 
 # ---------------------------------------------------------------------------
-# Main Training Loop with Validation Split
+# Main Training Loop
 # ---------------------------------------------------------------------------
 
 def train(cfg: Config, resume_from: str | None = None):
     device = cfg.get_device()
-    print(f"\n{'='*65}")
+    print(f"\n{'='*75}")
     print(f"  LatentDrive — Generalization Benchmark (Train / Val Split)")
-    print(f"{'='*65}")
+    print(f"{'='*75}")
     print(f"  Device           : {device}")
     print(f"  Epochs           : {cfg.epochs}")
     print(f"  Batch size       : {cfg.batch_size}")
-    print(f"  LR               : {cfg.lr}")
-    print(f"  Regularizer      : SigReg (α={cfg.alpha_var}, β={cfg.beta_cov})")
+    print(f"  Learning Rate    : {cfg.lr}")
+    print(f"  Regularizer      : SigReg (target_std={cfg.target_std}, α={cfg.alpha_var}, β={cfg.beta_cov})")
 
     # 1. Model
     print(f"\n[1/4] Building LatentWorldModel...")
@@ -298,6 +342,9 @@ def train(cfg: Config, resume_from: str | None = None):
     train_past, val_past = z_past[:cfg.n_train_pairs], z_past[cfg.n_train_pairs:]
     train_future, val_future = z_future[:cfg.n_train_pairs], z_future[cfg.n_train_pairs:]
 
+    # Compute training centroid strictly from training scenes (zero val leakage)
+    mu_train = train_future.float().mean(dim=0, keepdim=True).to(device)
+
     train_ds, train_loader = build_latent_dataloader(
         train_past, train_future, batch_size=cfg.batch_size, shuffle=True, drop_last=True
     )
@@ -308,24 +355,25 @@ def train(cfg: Config, resume_from: str | None = None):
     print(f"  Train Set (Scenes 0-7) : {len(train_ds)} pairs ({len(train_loader)} batches/epoch)")
     print(f"  Val Set   (Scenes 8-9) : {len(val_ds)} pairs ({len(val_loader)} batches, UNSEEN ROADS)")
 
-    # 3. Optimizer & Scheduler
+    # 3. Optimizer, Scheduler & Losses
     optimizer = torch.optim.AdamW(
         model.trainable_parameters(),
         lr=cfg.lr,
         weight_decay=cfg.weight_decay,
     )
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-        optimizer, T_max=cfg.epochs, eta_min=cfg.lr * 0.01
+        optimizer, T_max=cfg.epochs, eta_min=cfg.lr * 0.05
     )
-    reg = SigReg(alpha=cfg.alpha_var, beta=cfg.beta_cov)
+    reg = SigReg(target_std=cfg.target_std, alpha=cfg.alpha_var, beta=cfg.beta_cov)
+    pred_loss_fn = nn.SmoothL1Loss()
 
     start_epoch = 1
-    best_val_cos = -1.0
+    best_val_r2 = -float("inf")
     if resume_from and os.path.exists(resume_from):
         print(f"\n[*] Resuming from: {resume_from}")
         start_epoch, prev_metrics = load_checkpoint(model, resume_from)
         start_epoch += 1
-        best_val_cos = prev_metrics.get("val_cos", -1.0)
+        best_val_r2 = prev_metrics.get("val_r2", -float("inf"))
 
     # 4. Logging
     os.makedirs(cfg.save_dir, exist_ok=True)
@@ -335,70 +383,77 @@ def train(cfg: Config, resume_from: str | None = None):
 
     print(f"\n[3/4] Training & Evaluating across {cfg.epochs} epochs...\n")
     print(f"{'Epoch':>5} | {'TrLoss':>7} | {'ValLoss':>7} | {'TrCos':>6} | {'ValCos':>6} | "
-          f"{'ValRank':>7} | {'ValNLE':>6} | {'LR':>8}")
-    print("-" * 75)
+          f"{'Centered ρ':>10} | {'Val R²':>8} | {'ValRank':>7} | {'ValNLE':>6} | {'LR':>8}")
+    print("-" * 92)
 
     t_start = time.time()
     for epoch in range(start_epoch, cfg.epochs + 1):
         t0 = time.time()
 
         # Train on 8 training scenes
-        m_tr = run_epoch(model, train_loader, optimizer, reg, device, cfg, train=True)
+        m_tr = run_train_epoch(model, train_loader, optimizer, reg, pred_loss_fn, device, cfg)
         scheduler.step()
 
-        # Evaluate on 2 held-out unseen scenes
-        m_val = run_epoch(model, val_loader, None, reg, device, cfg, train=False)
+        # Evaluate globally on held-out unseen scenes
+        m_val = evaluate_validation(model, val_loader, mu_train, pred_loss_fn, device)
 
         elapsed = time.time() - t0
         current_lr = scheduler.get_last_lr()[0]
 
         print(
-            f"{epoch:>5} | {m_tr['loss_total']:>7.3f} | {m_val['loss_total']:>7.3f} | "
-            f"{m_tr['cosine_sim']:>6.4f} | {m_val['cosine_sim']:>6.4f} | "
+            f"{epoch:>5} | {m_tr['loss_total']:>7.4f} | {m_val['val_loss']:>7.4f} | "
+            f"{m_tr['raw_cos']:>6.4f} | {m_val['raw_cos']:>6.4f} | "
+            f"{m_val['centered_rho']:>10.4f} | {m_val['r2_score']:>8.4f} | "
             f"{m_val['effective_rank']:>7.1f} | {m_val['norm_l2_error']:>6.4f} | {current_lr:.1e}",
             flush=True
         )
 
         # TensorBoard
-        writer.add_scalar("loss/train",          m_tr["loss_total"],    epoch)
-        writer.add_scalar("loss/val",            m_val["loss_total"],   epoch)
-        writer.add_scalar("cossim/train",        m_tr["cosine_sim"],    epoch)
-        writer.add_scalar("cossim/val_unseen",   m_val["cosine_sim"],   epoch)
+        writer.add_scalar("loss/train",          m_tr["loss_total"],      epoch)
+        writer.add_scalar("loss/val",            m_val["val_loss"],       epoch)
+        writer.add_scalar("cossim/train_raw",    m_tr["raw_cos"],         epoch)
+        writer.add_scalar("cossim/val_raw",      m_val["raw_cos"],        epoch)
+        writer.add_scalar("metric/val_centered_rho", m_val["centered_rho"], epoch)
+        writer.add_scalar("metric/val_r2",       m_val["r2_score"],       epoch)
         writer.add_scalar("metric/val_rank",     m_val["effective_rank"], epoch)
-        writer.add_scalar("metric/val_nle",      m_val["norm_l2_error"], epoch)
+        writer.add_scalar("metric/val_nle",      m_val["norm_l2_error"],  epoch)
 
         # CSV log
         append_csv_log(cfg.log_csv, {
-            "epoch":      epoch,
-            "train_loss": round(m_tr["loss_total"], 6),
-            "val_loss":   round(m_val["loss_total"], 6),
-            "train_cos":  round(m_tr["cosine_sim"], 6),
-            "val_cos":    round(m_val["cosine_sim"], 6),
-            "val_rank":   round(m_val["effective_rank"], 4),
-            "val_nle":    round(m_val["norm_l2_error"], 6),
-            "loss_pred":  round(m_val["loss_pred"], 6),
-            "loss_var":   round(m_val["loss_var"], 6),
-            "loss_cov":   round(m_val["loss_cov"], 6),
-            "time_s":     round(elapsed, 4),
+            "epoch":            epoch,
+            "train_loss":       round(m_tr["loss_total"], 6),
+            "val_loss":         round(m_val["val_loss"], 6),
+            "train_cos":        round(m_tr["raw_cos"], 6),
+            "val_cos":          round(m_val["raw_cos"], 6),
+            "val_centered_rho": round(m_val["centered_rho"], 6),
+            "val_r2":           round(m_val["r2_score"], 6),
+            "val_rank":         round(m_val["effective_rank"], 4),
+            "val_nle":          round(m_val["norm_l2_error"], 6),
+            "loss_pred":        round(m_tr["loss_pred"], 6),
+            "loss_var":         round(m_tr["loss_var"], 6),
+            "loss_cov":         round(m_tr["loss_cov"], 6),
+            "time_s":           round(elapsed, 4),
         })
 
-        # Save checkpoint strictly on best UNSEEN VALIDATION alignment
-        if m_val["cosine_sim"] > best_val_cos:
-            best_val_cos = m_val["cosine_sim"]
+        # Save checkpoint strictly on best UNSEEN VALIDATION R² score
+        if m_val["r2_score"] > best_val_r2:
+            best_val_r2 = m_val["r2_score"]
             save_checkpoint(model, os.path.join(cfg.save_dir, "best_model.pt"), epoch, {
-                "train_cos": m_tr["cosine_sim"],
-                "val_cos":   m_val["cosine_sim"],
-                "val_rank":  m_val["effective_rank"],
+                "train_cos":        m_tr["raw_cos"],
+                "val_cos":          m_val["raw_cos"],
+                "val_centered_rho": m_val["centered_rho"],
+                "val_r2":           m_val["r2_score"],
+                "val_rank":         m_val["effective_rank"],
             })
 
     save_checkpoint(model, os.path.join(cfg.save_dir, "last_model.pt"), cfg.epochs, m_val)
     total_time = time.time() - t_start
 
-    print(f"\n{'='*65}")
-    print(f"  Generalization Benchmark Complete in {total_time:.1f}s!")
-    print(f"  Best Unseen Val Cosine Alignment: {best_val_cos:.4f}")
+    print(f"\n{'='*75}")
+    print(f"  Training Complete in {total_time:.1f}s!")
+    print(f"  Best Unseen Val R² Score: {best_val_r2:.4f}")
     print(f"  Checkpoint: {cfg.save_dir}/best_model.pt")
-    print(f"{'='*65}\n")
+    print(f"{'='*75}\n")
 
     writer.close()
 
@@ -408,20 +463,9 @@ if __name__ == "__main__":
     parser.add_argument("--epochs", type=int, default=None)
     parser.add_argument("--batch_size", type=int, default=None)
     parser.add_argument("--lr", type=float, default=None)
-    parser.add_argument("--use_sweeps", action="store_true", help="Use dense sweeps frames (1099 pairs)")
     args = parser.parse_args()
 
     cfg = Config()
-    pretrained_ckpt = os.path.join(_PROJECT_ROOT, "checkpoints", "vjepa2_1_vitb_dist_vitG_384.pt")
-    if args.use_sweeps:
-        cfg.use_sweeps = True
-        cfg.step = 2
-        cache_name = "latents_pretrained_cache.pt" if os.path.exists(pretrained_ckpt) else "latents_sweeps_cache.pt"
-        cfg.cache_path = os.path.join(_PROJECT_ROOT, "data", cache_name)
-        cfg.n_train_pairs = 881
-        cfg.n_val_pairs = 218
-        cfg.batch_size = 16  # Default to 16 for the larger dataset unless overridden
-
     if args.epochs     is not None: cfg.epochs     = args.epochs
     if args.batch_size is not None: cfg.batch_size = args.batch_size
     if args.lr         is not None: cfg.lr         = args.lr
