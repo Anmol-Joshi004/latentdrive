@@ -29,6 +29,7 @@ from PIL import Image
 from torchvision import transforms
 from sklearn.linear_model import RidgeClassifier
 from sklearn.preprocessing import StandardScaler
+from src.common import set_seed
 
 # ---------------------------------------------------------------------------
 # Path setup
@@ -71,7 +72,7 @@ def load_model(device):
     model = LatentWorldModel().to(device)
     if os.path.exists(CKPT_PATH):
         ckpt = torch.load(CKPT_PATH, map_location="cpu")
-        model.predictor.load_state_dict(ckpt["predictor"])
+        model.predictor.load_state_dict(ckpt["predictor"], strict=False)
         epoch = ckpt.get("epoch", "?")
         r2 = ckpt.get("metrics", {}).get("val_r2", "N/A")
         try:
@@ -269,9 +270,7 @@ def main():
     data = load_data_and_predictions(model, device)
     print(f"  Validation split size: {data['n_val']} held-out pairs")
 
-    torch.manual_seed(42)
-    random.seed(42)
-    np.random.seed(42)
+    set_seed(7)
 
     results = {}
     results["T1_permutation"] = test_cross_video_permutation(data["z_pred_val"], data["zf_val"], data["mu_train"])

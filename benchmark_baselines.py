@@ -39,9 +39,11 @@ from src.metrics import (
     normalized_l2_error,
 )
 from src.model import LatentWorldModel
+from src.common import set_seed
 
 
 def run_baselines_benchmark():
+    set_seed(7)
     device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
 
     # Priority cache selection
@@ -101,7 +103,7 @@ def run_baselines_benchmark():
     if os.path.exists(ckpt_path):
         model = LatentWorldModel().to(device)
         ckpt = torch.load(ckpt_path, map_location="cpu")
-        model.predictor.load_state_dict(ckpt["predictor"])
+        model.predictor.load_state_dict(ckpt["predictor"], strict=False)
         model.eval()
 
         with torch.no_grad():

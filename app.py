@@ -73,15 +73,13 @@ def init_engine():
     MODEL = LatentWorldModel().to(DEVICE)
     if os.path.exists(CKPT_PATH):
         ckpt = torch.load(CKPT_PATH, map_location="cpu")
-        MODEL.predictor.load_state_dict(ckpt["predictor"])
+        MODEL.predictor.load_state_dict(ckpt["predictor"], strict=False)
         print(f"  Loaded trained predictor checkpoint from epoch {ckpt['epoch']}")
 
     # Load Cache
     if os.path.exists(CACHE_PATH):
         CACHE_DATA = torch.load(CACHE_PATH, map_location="cpu")
-        if "encoder" in CACHE_DATA:
-            MODEL.encoder.load_state_dict(CACHE_DATA["encoder"])
-            print("  Loaded matching frozen encoder weights from cache.")
+        print(f"  Loaded pre-extracted latent cache ({len(CACHE_DATA.get('z_past', []))} pairs).")
 
     MODEL.eval()
 

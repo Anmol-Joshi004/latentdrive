@@ -40,6 +40,7 @@ warnings.filterwarnings("ignore", message="enable_nested_tensor")
 from src.dataset import NuScenesLatentDataset
 from src.model import LatentWorldModel
 from src.metrics import centered_cosine_similarity, r2_score_latent, effective_rank
+from src.common import set_seed
 
 # ---------------------------------------------------------------------------
 # Visual Styling
@@ -249,6 +250,7 @@ def plot_horizon_comparison(stats, output_path: str):
 
 
 def main():
+    set_seed(7)
     device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
     ckpt_path = os.path.join(_PROJECT_ROOT, "results", "checkpoints", "best_model.pt")
     out_fig = os.path.join(_PROJECT_ROOT, "results", "rollout_horizon_curve.png")
@@ -263,7 +265,7 @@ def main():
     model = LatentWorldModel().to(device)
     if os.path.exists(ckpt_path):
         ckpt = torch.load(ckpt_path, map_location="cpu")
-        model.predictor.load_state_dict(ckpt["predictor"])
+        model.predictor.load_state_dict(ckpt["predictor"], strict=False)
         print(f"  Loaded predictor from epoch {ckpt.get('epoch', 'N/A')}")
     else:
         print("  Warning: No trained predictor checkpoint found. Running with initial weights.")

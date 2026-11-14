@@ -286,13 +286,11 @@ def main():
     device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
     model = LatentWorldModel().to(device)
     ckpt = torch.load(ckpt_path, map_location="cpu")
-    model.predictor.load_state_dict(ckpt["predictor"])
+    model.predictor.load_state_dict(ckpt["predictor"], strict=False)
     model.eval()
 
     if os.path.exists(cache_path):
         cache = torch.load(cache_path, map_location="cpu")
-        if "encoder" in cache:
-            model.encoder.load_state_dict(cache["encoder"])
         z_past = cache["z_past"].to(device)
         z_future = cache["z_future"].to(device)
         with torch.no_grad():

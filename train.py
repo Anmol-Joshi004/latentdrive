@@ -52,6 +52,7 @@ warnings.filterwarnings("ignore", message="enable_nested_tensor")
 from src.dataset import NuScenesLatentDataset
 from src.model import LatentWorldModel
 from src.regularizer import SigReg
+from src.common import set_seed, get_device
 from src.metrics import (
     centered_cosine_similarity,
     r2_score_latent,
@@ -64,24 +65,27 @@ from src.metrics import (
 # Configuration
 # ---------------------------------------------------------------------------
 class Config:
+    # Determinism
+    seed          = 7      # Standardized global seed
+
     # Dataset
     data_root     = os.path.join(_PROJECT_ROOT, "data", "nuscenes_mini")
     version       = "v1.0-mini"
     clip_len      = 8
     step          = 2
     use_sweeps    = True
+    split_mode    = "standard"  # 'standard' (0-7 train, 8-9 val) or 'three_way' (0-6 train, 7 val, 8-9 test)
 
     # Pretrained cache preference
     _pretrained_cache = os.path.join(_PROJECT_ROOT, "data", "latents_pretrained_cache.pt")
     _has_pretrained   = os.path.exists(_pretrained_cache)
     cache_path    = _pretrained_cache if _has_pretrained else os.path.join(_PROJECT_ROOT, "data", "latents_cache.pt")
-    n_train_pairs = 881 if _has_pretrained else 204
-    n_val_pairs   = 218 if _has_pretrained else 50
 
     # Model
     embed_dim     = 768
     hidden_dim    = 512
     num_layers    = 3
+    dropout       = 0.1
 
     # Training
     epochs        = 25
@@ -103,12 +107,7 @@ class Config:
 
     @staticmethod
     def get_device():
-        if torch.backends.mps.is_available():
-            return torch.device("mps")
-        elif torch.cuda.is_available():
-            return torch.device("cuda")
-        else:
-            return torch.device("cpu")
+        return get_device()
 
 
 # ---------------------------------------------------------------------------
@@ -119,7 +118,10 @@ def get_or_create_latent_cache(model: LatentWorldModel, cfg: Config, device: tor
     if os.path.exists(cfg.cache_path):
         data = torch.load(cfg.cache_path, map_location="cpu")
         print(f"[Cache] Found pre-extracted latents at: {cfg.cache_path}")
-        return data["z_past"], data["z_future"]
+        # Verify resolution integrity
+        if data.get("resolution", 384) != 384:
+            raise ValueError(f"Cache at {cfg.cache_path} was generated with {data.get('resolution')}px. Native 384px is required.")
+        return data
 
     print(f"[Cache] First-time setup: Pre-extracting latents (sweeps={cfg.use_sweeps}, step={cfg.step})...")
     raw_dataset = NuScenesLatentDataset(
@@ -151,16 +153,23 @@ def get_or_create_latent_cache(model: LatentWorldModel, cfg: Config, device: tor
     z_past = torch.cat(z_past_list, dim=0)
     z_future = torch.cat(z_future_list, dim=0)
 
-    os.makedirs(os.path.dirname(cfg.cache_path), exist_ok=True)
-    torch.save({
+    # Collect scene names for dynamic, non-hardcoded splitting
+    scene_names = [p["scene_name"] for p in raw_dataset.pairs_records]
+
+    cache_payload = {
         "z_past": z_past,
         "z_future": z_future,
-        "encoder": model.encoder.state_dict(),
-        "n_train_pairs": cfg.n_train_pairs,
-        "n_val_pairs": cfg.n_val_pairs,
-    }, cfg.cache_path)
+        "model_id": "vjepa2_1_vitb_dist_vitG_384",
+        "target_hz": 2.0,
+        "resolution": 384,
+        "clip_len": cfg.clip_len,
+        "scene_names": scene_names,
+    }
+
+    os.makedirs(os.path.dirname(cfg.cache_path), exist_ok=True)
+    torch.save(cache_payload, cfg.cache_path)
     print(f"[Cache] Saved pre-extracted latents ({z_past.shape}) to: {cfg.cache_path}\n")
-    return z_past, z_future
+    return cache_payload
 
 
 def build_latent_dataloader(z_past: torch.Tensor, z_future: torch.Tensor, batch_size: int, shuffle: bool, drop_last: bool):
@@ -180,18 +189,33 @@ def save_checkpoint(model: LatentWorldModel, path: str, epoch: int, metrics: dic
 
 def load_checkpoint(model: LatentWorldModel, path: str):
     ckpt = torch.load(path, map_location="cpu")
-    model.predictor.load_state_dict(ckpt["predictor"])
+    model.predictor.load_state_dict(ckpt["predictor"], strict=False)
     print(f"  Loaded checkpoint from epoch {ckpt['epoch']} | {path}")
     return ckpt["epoch"], ckpt.get("metrics", {})
 
 
-def init_csv_log(path: str):
+def init_csv_log(path: str, resume: bool = False):
     os.makedirs(os.path.dirname(path), exist_ok=True)
+    if resume and os.path.exists(path):
+        print(f"[Log] Resuming from existing CSV log: {path}")
+        return
+
+    # Archive previous log to prevent silent data loss (Point 27)
+    if os.path.exists(path) and os.path.getsize(path) > 0:
+        timestamp = time.strftime("%Y%m%d_%H%M%S")
+        backup_path = path.replace(".csv", f"_{timestamp}.csv")
+        try:
+            import shutil
+            shutil.copy2(path, backup_path)
+            print(f"[Log] Archived previous log to: {backup_path}")
+        except Exception as e:
+            print(f"[Log] Warning: Could not archive previous log: {e}")
+
     with open(path, "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=[
             "epoch", "train_loss", "val_loss", "train_cos", "val_cos",
             "val_centered_rho", "val_r2", "val_rank", "val_nle",
-            "loss_pred", "loss_var", "loss_cov", "time_s"
+            "loss_pred", "loss_var", "loss_cov", "lr", "time_s"
         ])
         writer.writeheader()
 
@@ -316,11 +340,16 @@ def evaluate_validation(
 # ---------------------------------------------------------------------------
 
 def train(cfg: Config, resume_from: str | None = None):
+    # Enforce global determinism (Point 29)
+    set_seed(cfg.seed)
     device = cfg.get_device()
+
     print(f"\n{'='*75}")
     print(f"  LatentDrive — Generalization Benchmark (Train / Val Split)")
     print(f"{'='*75}")
     print(f"  Device           : {device}")
+    print(f"  Random Seed      : {cfg.seed}")
+    print(f"  Split Mode       : {cfg.split_mode}")
     print(f"  Epochs           : {cfg.epochs}")
     print(f"  Batch size       : {cfg.batch_size}")
     print(f"  Learning Rate    : {cfg.lr}")
@@ -336,11 +365,33 @@ def train(cfg: Config, resume_from: str | None = None):
 
     # 2. Data & Split
     print(f"\n[2/4] Partitioning Train & Validation splits...")
-    z_past, z_future = get_or_create_latent_cache(model, cfg, device)
+    cache_data = get_or_create_latent_cache(model, cfg, device)
+    z_past = cache_data["z_past"]
+    z_future = cache_data["z_future"]
+    scene_names = cache_data.get("scene_names", None)
 
-    # Strict scene separation
-    train_past, val_past = z_past[:cfg.n_train_pairs], z_past[cfg.n_train_pairs:]
-    train_future, val_future = z_future[:cfg.n_train_pairs], z_future[cfg.n_train_pairs:]
+    # Dynamic scene partitioning (Points 25 & 28)
+    if scene_names is not None:
+        unique_scenes = list(dict.fromkeys(scene_names))
+        if cfg.split_mode == "three_way":
+            train_scenes = set(unique_scenes[:7])   # Scenes 0-6
+            val_scenes   = set(unique_scenes[7:8])  # Scene 7
+            test_scenes  = set(unique_scenes[8:])   # Scenes 8-9
+            print(f"  [3-Way Split] Train: {len(train_scenes)} scenes | Val: {len(val_scenes)} scenes | Test: {len(test_scenes)} scenes")
+        else:
+            # Standard mini split: 8 train scenes (0-7), 2 val scenes (8-9)
+            train_scenes = set(unique_scenes[:8])
+            val_scenes   = set(unique_scenes[8:])
+
+        train_mask = torch.tensor([s in train_scenes for s in scene_names], dtype=torch.bool)
+        val_mask   = torch.tensor([s in val_scenes for s in scene_names], dtype=torch.bool)
+        train_past, val_past = z_past[train_mask], z_past[val_mask]
+        train_future, val_future = z_future[train_mask], z_future[val_mask]
+    else:
+        # Graceful fallback if cache was generated prior to scene metadata tracking
+        n_tr = cache_data.get("n_train_pairs", 881 if len(z_past) > 500 else 204)
+        train_past, val_past = z_past[:n_tr], z_past[n_tr:]
+        train_future, val_future = z_future[:n_tr], z_future[n_tr:]
 
     # Compute training centroid strictly from training scenes (zero val leakage)
     mu_train = train_future.float().mean(dim=0, keepdim=True).to(device)
@@ -352,8 +403,8 @@ def train(cfg: Config, resume_from: str | None = None):
         val_past, val_future, batch_size=cfg.batch_size, shuffle=False, drop_last=False
     )
 
-    print(f"  Train Set (Scenes 0-7) : {len(train_ds)} pairs ({len(train_loader)} batches/epoch)")
-    print(f"  Val Set   (Scenes 8-9) : {len(val_ds)} pairs ({len(val_loader)} batches, UNSEEN ROADS)")
+    print(f"  Train Set : {len(train_ds)} pairs ({len(train_loader)} batches/epoch)")
+    print(f"  Val Set   : {len(val_ds)} pairs ({len(val_loader)} batches, UNSEEN ROADS)")
 
     # 3. Optimizer, Scheduler & Losses
     optimizer = torch.optim.AdamW(
@@ -369,7 +420,8 @@ def train(cfg: Config, resume_from: str | None = None):
 
     start_epoch = 1
     best_val_r2 = -float("inf")
-    if resume_from and os.path.exists(resume_from):
+    is_resuming = resume_from is not None and os.path.exists(resume_from)
+    if is_resuming:
         print(f"\n[*] Resuming from: {resume_from}")
         start_epoch, prev_metrics = load_checkpoint(model, resume_from)
         start_epoch += 1
@@ -379,7 +431,7 @@ def train(cfg: Config, resume_from: str | None = None):
     os.makedirs(cfg.save_dir, exist_ok=True)
     os.makedirs(cfg.tb_dir,   exist_ok=True)
     writer = SummaryWriter(log_dir=cfg.tb_dir)
-    init_csv_log(cfg.log_csv)
+    init_csv_log(cfg.log_csv, resume=is_resuming)
 
     print(f"\n[3/4] Training & Evaluating across {cfg.epochs} epochs...\n")
     print(f"{'Epoch':>5} | {'TrLoss':>7} | {'ValLoss':>7} | {'TrCos':>6} | {'ValCos':>6} | "
@@ -459,15 +511,22 @@ def train(cfg: Config, resume_from: str | None = None):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--epochs", type=int, default=None)
-    parser.add_argument("--batch_size", type=int, default=None)
-    parser.add_argument("--lr", type=float, default=None)
+    parser = argparse.ArgumentParser(description="Train LatentDrive Transformer Predictor")
+    parser.add_argument("--epochs", type=int, default=None, help="Number of training epochs")
+    parser.add_argument("--batch_size", type=int, default=None, help="Mini-batch size")
+    parser.add_argument("--lr", type=float, default=None, help="Peak learning rate")
+    parser.add_argument("--seed", type=int, default=7, help="Global deterministic random seed (default: 7)")
+    parser.add_argument("--split_mode", type=str, default="standard", choices=["standard", "three_way"], help="Partition strategy: standard (0-7 train, 8-9 val) or three_way (0-6 train, 7 val, 8-9 test)")
+    parser.add_argument("--use_sweeps", action="store_true", default=True, help="Use 2.0 Hz dense sweeps")
+    parser.add_argument("--resume", type=str, default=None, help="Path to checkpoint to resume training from")
     args = parser.parse_args()
 
     cfg = Config()
     if args.epochs     is not None: cfg.epochs     = args.epochs
     if args.batch_size is not None: cfg.batch_size = args.batch_size
     if args.lr         is not None: cfg.lr         = args.lr
+    if args.seed       is not None: cfg.seed       = args.seed
+    if args.split_mode is not None: cfg.split_mode = args.split_mode
+    if args.use_sweeps is not None: cfg.use_sweeps = args.use_sweeps
 
-    train(cfg)
+    train(cfg, resume_from=args.resume)

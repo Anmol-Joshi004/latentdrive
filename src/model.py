@@ -203,78 +203,100 @@ class VJEPAEncoder(nn.Module):
 class LatentPredictor(nn.Module):
     """
     A lightweight 3-layer Transformer that predicts the future latent vector
-    given the past latent vector.
+    given the past latent vector or a sequence of past latent vectors.
 
-    Why Transformer and not MLP?
-      - A Transformer can be extended later to take a sequence of past latents
-        (not just one), enabling multi-step prediction — important for research.
-      - Even with a single input token, it generalises better than a plain MLP
-        because the attention + FFN blocks separate content from positional info.
+    Supports both:
+      - Single-step input:      z_past of shape [B, embed_dim]
+      - Temporal sequence input: z_past of shape [B, seq_len, embed_dim]
 
     Architecture:
       Linear(embed_dim → hidden_dim)
-      + 3 × TransformerEncoderLayer(d_model=hidden_dim, nhead=4, ffn=hidden_dim*4)
+      + Learnable Temporal Positional Encoding (up to max_seq_len tokens)
+      + 3 × TransformerEncoderLayer(d_model=hidden_dim, nhead=4, ffn=hidden_dim*4, dropout=0.1)
       + Linear(hidden_dim → embed_dim)   [residual projection back]
+      + LayerNorm(embed_dim)
 
-    Input:  z_past  [B, embed_dim]
+    Input:  z_past  [B, embed_dim] or [B, S, embed_dim]
     Output: z_pred  [B, embed_dim]
     """
 
-    def __init__(self, embed_dim: int = 768, hidden_dim: int = 512, num_layers: int = 3, num_heads: int = 4, dropout: float = 0.1):
+    def __init__(
+        self,
+        embed_dim: int = 768,
+        hidden_dim: int = 512,
+        num_layers: int = 3,
+        num_heads: int = 4,
+        dropout: float = 0.1,
+        max_seq_len: int = 16,
+    ):
         super().__init__()
         self.embed_dim = embed_dim
         self.hidden_dim = hidden_dim
+        self.max_seq_len = max_seq_len
 
-        # MPS (Apple Silicon) does not support dropout inside scaled_dot_product_attention.
-        # We detect MPS at build time and fall back to 0.0 dropout automatically.
-        _mps_active = torch.backends.mps.is_available()
-        _dropout = 0.0 if _mps_active else dropout
-        if _mps_active and dropout > 0:
-            import warnings
-            warnings.warn(
-                "MPS detected: TransformerEncoderLayer dropout set to 0.0 "
-                "(MPS does not support dropout in scaled_dot_product_attention).",
-                UserWarning,
-            )
-
-        # Project to hidden_dim (can differ from embed_dim for efficiency)
+        # Project input latents to hidden_dim
         self.input_proj = nn.Linear(embed_dim, hidden_dim)
 
-        # 3 Transformer encoder layers (self-attention + FFN)
+        # Learnable temporal positional embedding for sequence inputs
+        self.pos_embed = nn.Parameter(torch.zeros(1, max_seq_len, hidden_dim))
+        nn.init.trunc_normal_(self.pos_embed, std=0.02)
+
+        # Standardized 3-layer Transformer Encoder (Pre-LN)
+        # Consistent dropout across all hardware backends (MPS, CUDA, CPU)
         encoder_layer = nn.TransformerEncoderLayer(
             d_model=hidden_dim,
             nhead=num_heads,
             dim_feedforward=hidden_dim * 4,
-            dropout=_dropout,
+            dropout=dropout,
             activation="gelu",
-            batch_first=True,   # input is [B, seq_len, dim] — matches our [B, 1, hidden_dim]
-            norm_first=True,    # pre-norm (more stable training)
+            batch_first=True,   # input is [B, seq_len, hidden_dim]
+            norm_first=True,    # pre-norm for stable optimization
         )
         self.transformer = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
 
         # Project back to embed_dim
         self.output_proj = nn.Linear(hidden_dim, embed_dim)
 
-        # Layer norm at output for stability
+        # Layer norm at output for representation stability
         self.out_norm = nn.LayerNorm(embed_dim)
 
     def forward(self, z_past: torch.Tensor) -> torch.Tensor:
         """
         Args:
-            z_past: [B, embed_dim]
+            z_past: [B, embed_dim] or [B, S, embed_dim]
 
         Returns:
-            z_pred: [B, embed_dim]
+            z_pred: [B, embed_dim] (predicted next latent state)
         """
-        # Add a fake sequence dimension: [B, embed_dim] → [B, 1, hidden_dim]
-        x = self.input_proj(z_past).unsqueeze(1)   # [B, 1, hidden_dim]
+        if z_past.dim() == 2:
+            # Single-step input: [B, embed_dim] → [B, 1, embed_dim]
+            x = z_past.unsqueeze(1)
+            is_single_token = True
+        elif z_past.dim() == 3:
+            # Temporal sequence input: [B, S, embed_dim]
+            x = z_past
+            is_single_token = False
+        else:
+            raise ValueError(f"Expected 2D [B, D] or 3D [B, S, D] tensor, got shape {z_past.shape}")
 
-        # Transformer (self-attention over 1 token — essentially a deep FFN)
-        x = self.transformer(x)                    # [B, 1, hidden_dim]
+        seq_len = x.shape[1]
+        if seq_len > self.max_seq_len:
+            raise ValueError(f"Sequence length {seq_len} exceeds max_seq_len {self.max_seq_len}")
 
-        # Remove sequence dim and project back
-        x = x.squeeze(1)                           # [B, hidden_dim]
-        z_pred = self.out_norm(self.output_proj(x))  # [B, embed_dim]
+        # Linear projection to hidden_dim
+        x = self.input_proj(x)  # [B, S, hidden_dim]
+
+        # Add temporal positional embedding
+        x = x + self.pos_embed[:, :seq_len, :]
+
+        # Transformer self-attention across temporal sequence
+        x = self.transformer(x)  # [B, S, hidden_dim]
+
+        # Read out the final temporal token representation
+        x_last = x[:, -1, :]     # [B, hidden_dim]
+
+        # Project back to latent space and normalize
+        z_pred = self.out_norm(self.output_proj(x_last))  # [B, embed_dim]
         return z_pred
 
 
