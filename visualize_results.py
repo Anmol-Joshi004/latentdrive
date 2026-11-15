@@ -1,21 +1,21 @@
 """
 visualize_results.py — Publication-Quality Figures for LatentDrive
 ===================================================================
-Generates visual figures for BTP report and defense presentations:
+Generates visual figures for scientific evaluation and publication:
 
   1. results/training_curves.png
      - 4-panel plot showing Generalization dynamics:
-       (a) Train Loss vs Unseen Validation Loss
-       (b) SigReg Anti-Collapse Components (Variance & Covariance)
-       (c) Cosine Alignment: Train vs Held-Out Unseen Roads
-       (d) Unseen Validation Effective Rank & Relative Error
+       (a) Train Prediction Loss vs Unseen Validation Loss
+       (b) Validation Centered Correlation (ρ) & R² Explained Variance
+       (c) Directional Cosine Alignment: Train vs Held-Out Unseen Roads
+       (d) Unseen Validation Effective Rank & Relative L2 Error
 
   2. results/latent_distribution.png
-     - Empirical distribution of latent activations vs standard normal N(0, 1)
-     - Per-dimension variance plot across all 768 dimensions (proves anti-collapse).
+     - Empirical distribution of latent representations and residual displacements Δz.
+     - Per-dimension standard deviation across all 768 dimensions.
 
   3. results/latent_pca_trajectory.png
-     - 2D PCA trajectory map tracking scene latent state progression over time.
+     - 2D PCA trajectory map tracking autonomous driving latent state progression over time.
 
 Usage:
     cd /Users/anmoljoshi/Desktop/btp/latentdrive
@@ -26,7 +26,6 @@ import os
 import sys
 import csv
 import warnings
-import argparse
 import numpy as np
 import matplotlib.pyplot as plt
 from sklearn.decomposition import PCA
@@ -34,20 +33,15 @@ from sklearn.decomposition import PCA
 import torch
 import torch.nn.functional as F
 
-# ---------------------------------------------------------------------------
-# Path setup
-# ---------------------------------------------------------------------------
 _PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _PROJECT_ROOT)
 
 warnings.filterwarnings("ignore", category=FutureWarning, module="timm")
 warnings.filterwarnings("ignore", message="enable_nested_tensor")
 
-from src.model import LatentWorldModel
+from src.model import LatentPredictor
+from src.common import validate_cache, get_device
 
-# ---------------------------------------------------------------------------
-# Visual Styling (Publication Quality)
-# ---------------------------------------------------------------------------
 plt.style.use("seaborn-v0_8-whitegrid" if "seaborn-v0_8-whitegrid" in plt.style.available else "default")
 plt.rcParams.update({
     "font.size": 11,
@@ -71,47 +65,49 @@ def plot_training_curves(csv_path: str, output_path: str):
     data = {
         "epoch": [], "train_loss": [], "val_loss": [], "train_cos": [],
         "val_cos": [], "val_rank": [], "val_nle": [], "loss_pred": [],
-        "loss_var": [], "loss_cov": []
+        "val_centered_rho": [], "val_r2": [],
     }
     with open(csv_path, "r") as f:
         reader = csv.DictReader(f)
         for row in reader:
             for k in data:
-                if k in row:
+                if k in row and row[k] != "":
                     data[k].append(float(row[k]))
 
     epochs = np.array(data["epoch"])
     fig, axes = plt.subplots(2, 2, figsize=(14, 10))
 
-    # Panel 1: Train vs Validation Loss
+    # Panel 1: Train Prediction Loss vs Validation Loss (Fair 1:1 MSE comparison)
     ax1 = axes[0, 0]
-    ax1.plot(epochs, data["train_loss"], label="Train Loss (Scenes 0-7)", color="#1f77b4", linewidth=2)
-    ax1.plot(epochs, data["val_loss"], label="Val Loss (Unseen Scenes 8-9)", color="#d62728", linestyle="--", linewidth=2)
+    train_loss = data["loss_pred"] if len(data["loss_pred"]) == len(epochs) else data["train_loss"]
+    ax1.plot(epochs, train_loss, label="Train MSE Loss", color="#1f77b4", linewidth=2)
+    ax1.plot(epochs, data["val_loss"], label="Val MSE Loss (Unseen Log)", color="#d62728", linestyle="--", linewidth=2)
     ax1.set_xlabel("Epoch")
-    ax1.set_ylabel("Loss Value")
+    ax1.set_ylabel("MSE Loss")
     ax1.set_title("(a) Objective Convergence & Generalization", fontweight="bold")
     ax1.legend(loc="upper right")
     ax1.grid(True, linestyle=":", alpha=0.6)
 
-    # Panel 2: Anti-Collapse Regularizers
+    # Panel 2: Validation Centered Correlation & R²
     ax2 = axes[0, 1]
-    ax2.plot(epochs, data["loss_var"], label=r"Variance Penalty ($\alpha=25$)", color="#2ca02c")
-    ax2.plot(epochs, data["loss_cov"], label=r"Covariance Penalty ($\beta=1$)", color="#9467bd", linestyle="--")
+    if len(data["val_centered_rho"]) == len(epochs):
+        ax2.plot(epochs, data["val_centered_rho"], label="Val Centered Correlation (ρ)", color="#2ca02c", linewidth=2)
+    if len(data["val_r2"]) == len(epochs):
+        ax2.plot(epochs, data["val_r2"], label="Val R² Score", color="#9467bd", linestyle="--", linewidth=2)
+    ax2.axhline(0.0, color="gray", linestyle=":", label="Mean Baseline (R²=0)")
     ax2.set_xlabel("Epoch")
-    ax2.set_ylabel("Regularizer Penalty")
-    ax2.set_title("(b) SigReg Anti-Collapse Dynamics", fontweight="bold")
-    ax2.legend(loc="upper right")
+    ax2.set_ylabel("Metric Value")
+    ax2.set_title("(b) Dynamic Motion Generalization Metrics", fontweight="bold")
+    ax2.legend(loc="lower right")
     ax2.grid(True, linestyle=":", alpha=0.6)
 
-    # Panel 3: Cosine Similarity Generalization Gap
+    # Panel 3: Cosine Alignment
     ax3 = axes[1, 0]
-    ax3.plot(epochs, data["train_cos"], label="Train Alignment", color="#1f77b4", alpha=0.7)
+    ax3.plot(epochs, data["train_cos"], label="Train Cosine", color="#1f77b4", alpha=0.7)
     val_cos_arr = np.array(data["val_cos"])
-    ax3.plot(epochs, val_cos_arr, label="Val Alignment (Unseen Roads)", color="#ff7f0e", marker="o", markersize=3)
+    ax3.plot(epochs, val_cos_arr, label="Val Cosine (Unseen Log)", color="#ff7f0e", marker="o", markersize=3)
     best_idx = np.argmax(val_cos_arr)
-    best_epoch = epochs[best_idx]
-    best_val_cos = val_cos_arr[best_idx]
-    ax3.scatter([best_epoch], [best_val_cos], color="#d62728", s=100, zorder=5, label=f"Peak Val: {best_val_cos:.4f} (Ep {int(best_epoch)})")
+    ax3.scatter([epochs[best_idx]], [val_cos_arr[best_idx]], color="#d62728", s=100, zorder=5, label=f"Peak: {val_cos_arr[best_idx]:.4f}")
     ax3.set_xlabel("Epoch")
     ax3.set_ylabel("Cosine Similarity")
     ax3.set_title("(c) Directional Latent Future Alignment", fontweight="bold")
@@ -143,33 +139,25 @@ def plot_training_curves(csv_path: str, output_path: str):
     print(f"[+] Saved training curves figure to: {output_path}")
 
 
-def plot_latent_distribution(z_pred: np.ndarray, output_path: str):
+def plot_latent_distribution(z_pred: np.ndarray, z_past: np.ndarray, output_path: str):
     fig, axes = plt.subplots(1, 2, figsize=(14, 5.5))
 
-    ax1 = axes[0]
-    flat_z = z_pred.flatten()
-    if len(flat_z) > 50000:
-        sample_vals = np.random.choice(flat_z, 50000, replace=False)
-    else:
-        sample_vals = flat_z
+    delta_z = z_pred - z_past
+    flat_delta = delta_z.flatten()
 
+    ax1 = axes[0]
     ax1.hist(
-        sample_vals,
+        flat_delta[:50000],
         bins=60,
         density=True,
         alpha=0.65,
         color="#1f77b4",
         edgecolor="white",
-        label=r"Latent Activations $z_{pred}$",
+        label=r"Predicted Residual $\Delta z = z_{pred} - z_{past}$",
     )
-
-    x = np.linspace(-4, 4, 200)
-    pdf = (1.0 / np.sqrt(2 * np.pi)) * np.exp(-0.5 * x**2)
-    ax1.plot(x, pdf, "r--", linewidth=2.5, label=r"Target $\mathcal{N}(0, 1)$ Density")
-    ax1.set_xlabel("Latent Activation Value")
+    ax1.set_xlabel("Residual Activation Value")
     ax1.set_ylabel("Probability Density")
-    ax1.set_title("(a) Empirical Latent Distribution vs Standard Normal", fontweight="bold")
-    ax1.set_xlim(-4, 4)
+    ax1.set_title("(a) Empirical Distribution of Residual Latent Displacements", fontweight="bold")
     ax1.legend(loc="upper right")
     ax1.grid(True, linestyle=":", alpha=0.6)
 
@@ -178,11 +166,9 @@ def plot_latent_distribution(z_pred: np.ndarray, output_path: str):
     dims = np.arange(len(stds))
 
     ax2.plot(dims, stds, color="#2ca02c", alpha=0.7, label=r"Dimension $\sigma_j$")
-    ax2.axhline(1.0, color="red", linestyle="--", linewidth=2, label=r"SigReg Minimum Target ($\sigma \geq 1$)")
     ax2.set_xlabel("Latent Feature Dimension Index (0 to 767)")
     ax2.set_ylabel(r"Standard Deviation $\sigma$")
-    ax2.set_title("(b) Per-Dimension Variance Across Driving Latent Space", fontweight="bold")
-    ax2.set_ylim(0, max(2.5, float(np.max(stds)) * 1.2))
+    ax2.set_title("(b) Per-Dimension Variance Across Latent Space", fontweight="bold")
     ax2.legend(loc="upper right")
     ax2.grid(True, linestyle=":", alpha=0.6)
 
@@ -231,15 +217,6 @@ def plot_latent_trajectories(z_pred: np.ndarray, z_future: np.ndarray, output_pa
             color="gray",
             alpha=0.5,
         )
-        if t % 5 == 0 or t == n_steps - 1:
-            ax.text(
-                z_future_2d[t, 0],
-                z_future_2d[t, 1],
-                f" $t_{{{t}}}$",
-                fontsize=9,
-                color="#1b5e20",
-                fontweight="bold",
-            )
 
     ax.scatter([z_future_2d[0, 0]], [z_future_2d[0, 1]], s=140, facecolors="none", edgecolors="#2ca02c", linewidths=2.5, zorder=6)
     ax.scatter([z_pred_2d[0, 0]], [z_pred_2d[0, 1]], s=140, facecolors="none", edgecolors="#d62728", linewidths=2.5, zorder=6)
@@ -265,15 +242,7 @@ def main():
     dist_out = os.path.join(results_dir, "latent_distribution.png")
     traj_out = os.path.join(results_dir, "latent_pca_trajectory.png")
     ckpt_path = os.path.join(results_dir, "checkpoints", "best_model.pt")
-    pretrained_cache = os.path.join(_PROJECT_ROOT, "data", "latents_pretrained_cache.pt")
-    sweeps_cache     = os.path.join(_PROJECT_ROOT, "data", "latents_sweeps_cache.pt")
-    base_cache       = os.path.join(_PROJECT_ROOT, "data", "latents_cache.pt")
-    if os.path.exists(pretrained_cache):
-        cache_path = pretrained_cache
-    elif os.path.exists(sweeps_cache):
-        cache_path = sweeps_cache
-    else:
-        cache_path = base_cache
+    cache_path = os.path.join(_PROJECT_ROOT, "data", "latents_pretrained_cache.pt")
 
     print(f"\n{'='*60}")
     print("  LatentDrive — Publication Visualizations Generator")
@@ -282,31 +251,31 @@ def main():
     print("[1/3] Generating train/validation curves...")
     plot_training_curves(csv_path, curves_out)
 
-    print("\n[2/3] Loading checkpoint & computing latent trajectories...")
-    device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
-    model = LatentWorldModel().to(device)
+    print("\n[2/3] Loading predictor checkpoint & computing latent trajectories...")
+    device = get_device()
     ckpt = torch.load(ckpt_path, map_location="cpu")
-    model.predictor.load_state_dict(ckpt["predictor"], strict=False)
-    model.eval()
+    predictor = LatentPredictor(embed_dim=768, hidden_dim=512, num_layers=3, num_heads=8).to(device)
+    predictor.load_state_dict(ckpt["predictor"], strict=True)
+    predictor.eval()
 
     if os.path.exists(cache_path):
         cache = torch.load(cache_path, map_location="cpu")
+        validate_cache(cache)
         z_past = cache["z_past"].to(device)
         z_future = cache["z_future"].to(device)
-        with torch.no_grad():
-            z_pred = model.predictor(z_past)
-        z_pred_np = z_pred.cpu().numpy()
-        z_future_np = z_future.cpu().numpy()
-    else:
-        print("[-] Cache not found; skipping distribution and trajectory generation.")
-        return
 
-    print("\n[3/3] Generating latent distribution & PCA trajectory figures...")
-    plot_latent_distribution(z_pred_np, dist_out)
-    plot_latent_trajectories(z_pred_np, z_future_np, traj_out)
+        with torch.no_grad():
+            z_pred = predictor(z_past).cpu().numpy()
+
+        z_past_np = z_past.cpu().numpy()
+        z_future_np = z_future.cpu().numpy()
+
+        print("[3/3] Generating latent distribution & PCA trajectory figures...")
+        plot_latent_distribution(z_pred, z_past_np, dist_out)
+        plot_latent_trajectories(z_pred, z_future_np, traj_out)
 
     print(f"\n{'='*60}")
-    print("  All figures generated successfully in results/")
+    print("  Visualizations complete!")
     print(f"{'='*60}\n")
 
 

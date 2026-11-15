@@ -63,3 +63,24 @@ def count_parameters(model: nn.Module) -> dict:
         "frozen": frozen,
         "total": total,
     }
+
+
+REQUIRED_CACHE_KEYS = ("z_past", "z_future", "model_id", "clip_len", "step", "resolution", "dt", "scene_names")
+
+
+def validate_cache(cache: dict, cfg=None) -> None:
+    """
+    Validates cache provenance and consistency against configuration.
+    Fails fast if cache was generated with wrong model, resolution, or missing metadata.
+    """
+    for k in REQUIRED_CACHE_KEYS:
+        if k not in cache:
+            raise KeyError(f"[Cache Validation Error] Missing required provenance key '{k}'.")
+    if cache.get("resolution") != 384:
+        raise ValueError(f"[Cache Validation Error] Resolution mismatch: expected 384, got {cache.get('resolution')}")
+    if cache.get("model_id") != "vjepa2_1_vitb_dist_vitG_384":
+        raise ValueError(f"[Cache Validation Error] Model ID mismatch: expected 'vjepa2_1_vitb_dist_vitG_384', got '{cache.get('model_id')}'")
+    if cfg is not None:
+        if hasattr(cfg, "clip_len") and cache.get("clip_len") != cfg.clip_len:
+            raise ValueError(f"[Cache Validation Error] clip_len mismatch: cache={cache.get('clip_len')}, cfg={cfg.clip_len}")
+

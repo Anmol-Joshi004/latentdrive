@@ -125,7 +125,7 @@ def run_profiler(target_device: str | None = None, batch_size: int = 1):
 
     # 1. Profile LatentPredictor
     print(f"\n[1/3] Profiling LatentPredictor (3-Layer Transformer)...")
-    predictor = LatentPredictor(embed_dim=768, hidden_dim=512, num_layers=3, num_heads=4).to(device)
+    predictor = LatentPredictor(embed_dim=768, hidden_dim=512, num_layers=3, num_heads=8).to(device)
     p_params = count_parameters(predictor)
     print(f"  Trainable Params : {p_params['trainable']:,} ({p_params['trainable']/1e6:.2f}M)")
     print(f"  Frozen Params    : {p_params['frozen']:,}")

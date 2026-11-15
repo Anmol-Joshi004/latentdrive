@@ -23,9 +23,10 @@ import matplotlib.gridspec as gridspec
 from PIL import Image
 import numpy as np
 
-# Add src/ to path so we can import dataset.py
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "src"))
-from dataset import NuScenesLatentDataset
+# Add project root to path
+_PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, _PROJECT_ROOT)
+from src.dataset import NuScenesLatentDataset
 
 # ---------------------------------------------------------------------------
 # Config
@@ -74,8 +75,8 @@ def main():
     print("\n[3/4] Inspecting Sample #0:")
     sample = dataset[0]
 
-    past   = sample["past"]    # Tensor [8, 3, 224, 224]
-    future = sample["future"]  # Tensor [8, 3, 224, 224]
+    past   = sample["past"]    # Tensor [8, 3, 384, 384]
+    future = sample["future"]  # Tensor [8, 3, 384, 384]
 
     print(f"  past tensor shape   : {list(past.shape)}")
     print(f"  future tensor shape : {list(future.shape)}")
@@ -169,9 +170,8 @@ def main():
     print("\n" + "=" * 60)
     print("  VERIFICATION COMPLETE")
     print("=" * 60)
-    print(f"\n  Dataset is healthy. {len(dataset)} pairs ready for training.")
+    print(f"\n  Dataset is healthy. {len(dataset)} pairs ready.")
     print(f"  Visual examples saved in: results/")
-    print("\n  Next step: src/model.py — build V-JEPA encoder + predictor")
 
 
 if __name__ == "__main__":

@@ -52,13 +52,15 @@ warnings.filterwarnings("ignore", message="enable_nested_tensor")
 from src.dataset import NuScenesLatentDataset
 from src.model import LatentWorldModel
 from src.regularizer import SigReg
-from src.common import set_seed, get_device
+from src.common import set_seed, get_device, validate_cache
+from src.splits import get_mini_splits, get_trainval_splits
 from src.metrics import (
     centered_cosine_similarity,
     r2_score_latent,
     effective_rank,
     normalized_l2_error,
 )
+from nuscenes.nuscenes import NuScenes
 
 
 # ---------------------------------------------------------------------------
@@ -74,12 +76,9 @@ class Config:
     clip_len      = 8
     step          = 2
     use_sweeps    = True
-    split_mode    = "standard"  # 'standard' (0-7 train, 8-9 val) or 'three_way' (0-6 train, 7 val, 8-9 test)
 
-    # Pretrained cache preference
-    _pretrained_cache = os.path.join(_PROJECT_ROOT, "data", "latents_pretrained_cache.pt")
-    _has_pretrained   = os.path.exists(_pretrained_cache)
-    cache_path    = _pretrained_cache if _has_pretrained else os.path.join(_PROJECT_ROOT, "data", "latents_cache.pt")
+    # Pretrained cache
+    cache_path    = os.path.join(_PROJECT_ROOT, "data", "latents_pretrained_cache.pt")
 
     # Model
     embed_dim     = 768
@@ -94,11 +93,11 @@ class Config:
     weight_decay  = 1e-4
     num_workers   = 0
 
-    # Pillar 4: Loss weights & Regularizer Calibration
+    # Loss: Pure Residual Dynamics (SigReg ablated off per P2-3 audit)
     lambda_pred   = 1.0
-    target_std    = 0.20   # Empirical std of frozen Meta V-JEPA 2 ViT-B latents
-    alpha_var     = 1.0    # Balanced variance penalty
-    beta_cov      = 0.1    # Balanced covariance penalty
+    target_std    = 0.20
+    alpha_var     = 0.0    # Ablated off: frozen targets cannot collapse
+    beta_cov      = 0.0    # Ablated off: pure residual prediction
 
     # Logging
     save_dir      = os.path.join(_PROJECT_ROOT, "results", "checkpoints")
@@ -178,18 +177,27 @@ def build_latent_dataloader(z_past: torch.Tensor, z_future: torch.Tensor, batch_
     return dataset, loader
 
 
-def save_checkpoint(model: LatentWorldModel, path: str, epoch: int, metrics: dict):
+def save_checkpoint(model: LatentWorldModel, path: str, epoch: int, metrics: dict, optimizer=None, scheduler=None):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    torch.save({
+    payload = {
         "epoch":     epoch,
         "predictor": model.predictor.state_dict(),
         "metrics":   metrics,
-    }, path)
+    }
+    if optimizer is not None:
+        payload["optimizer"] = optimizer.state_dict()
+    if scheduler is not None:
+        payload["scheduler"] = scheduler.state_dict()
+    torch.save(payload, path)
 
 
-def load_checkpoint(model: LatentWorldModel, path: str):
+def load_checkpoint(model: LatentWorldModel, path: str, optimizer=None, scheduler=None):
     ckpt = torch.load(path, map_location="cpu")
-    model.predictor.load_state_dict(ckpt["predictor"], strict=False)
+    model.predictor.load_state_dict(ckpt["predictor"], strict=True)
+    if optimizer is not None and "optimizer" in ckpt:
+        optimizer.load_state_dict(ckpt["optimizer"])
+    if scheduler is not None and "scheduler" in ckpt:
+        scheduler.load_state_dict(ckpt["scheduler"])
     print(f"  Loaded checkpoint from epoch {ckpt['epoch']} | {path}")
     return ckpt["epoch"], ckpt.get("metrics", {})
 
@@ -363,35 +371,35 @@ def train(cfg: Config, resume_from: str | None = None):
         num_layers=cfg.num_layers,
     ).to(device)
 
-    # 2. Data & Split
+    # 2. Data & Split (P0-1 Fix: Strict Log-Disjoint Partitions)
     print(f"\n[2/4] Partitioning Train & Validation splits...")
     cache_data = get_or_create_latent_cache(model, cfg, device)
+    validate_cache(cache_data, cfg)
+
     z_past = cache_data["z_past"]
     z_future = cache_data["z_future"]
-    scene_names = cache_data.get("scene_names", None)
+    scene_names = cache_data["scene_names"]
+    dt = cache_data.get("dt", 0.0843)
+    print(f"  [Cache Provenance] Model: {cache_data.get('model_id')} | Resolution: {cache_data.get('resolution')} | dt: {dt:.4f}s")
 
-    # Dynamic scene partitioning (Points 25 & 28)
-    if scene_names is not None:
-        unique_scenes = list(dict.fromkeys(scene_names))
-        if cfg.split_mode == "three_way":
-            train_scenes = set(unique_scenes[:7])   # Scenes 0-6
-            val_scenes   = set(unique_scenes[7:8])  # Scene 7
-            test_scenes  = set(unique_scenes[8:])   # Scenes 8-9
-            print(f"  [3-Way Split] Train: {len(train_scenes)} scenes | Val: {len(val_scenes)} scenes | Test: {len(test_scenes)} scenes")
-        else:
-            # Standard mini split: 8 train scenes (0-7), 2 val scenes (8-9)
-            train_scenes = set(unique_scenes[:8])
-            val_scenes   = set(unique_scenes[8:])
+    nusc = NuScenes(version=cfg.version, dataroot=cfg.data_root, verbose=False)
+    split_info = get_mini_splits(nusc) if "mini" in cfg.version else get_trainval_splits(nusc)
 
-        train_mask = torch.tensor([s in train_scenes for s in scene_names], dtype=torch.bool)
-        val_mask   = torch.tensor([s in val_scenes for s in scene_names], dtype=torch.bool)
-        train_past, val_past = z_past[train_mask], z_past[val_mask]
-        train_future, val_future = z_future[train_mask], z_future[val_mask]
-    else:
-        # Graceful fallback if cache was generated prior to scene metadata tracking
-        n_tr = cache_data.get("n_train_pairs", 881 if len(z_past) > 500 else 204)
-        train_past, val_past = z_past[:n_tr], z_past[n_tr:]
-        train_future, val_future = z_future[:n_tr], z_future[n_tr:]
+    train_scenes     = set(split_info["train"])
+    inner_val_scenes = set(split_info["inner_val"])
+    test_scenes      = set(split_info["test"])
+
+    print(f"  [Log-Disjoint Splits]")
+    print(f"    Train     : {sorted(list(train_scenes))} ({len(split_info['train_logs'])} logs)")
+    print(f"    Inner-Val : {sorted(list(inner_val_scenes))} ({len(split_info['val_logs'])} logs)")
+    print(f"    Test      : {sorted(list(test_scenes))} ({len(split_info['test_logs'])} logs - UNTOUCHED)")
+
+    train_mask = torch.tensor([s in train_scenes for s in scene_names], dtype=torch.bool)
+    val_mask   = torch.tensor([s in inner_val_scenes for s in scene_names], dtype=torch.bool)
+    test_mask  = torch.tensor([s in test_scenes for s in scene_names], dtype=torch.bool)
+
+    train_past, val_past = z_past[train_mask], z_past[val_mask]
+    train_future, val_future = z_future[train_mask], z_future[val_mask]
 
     # Compute training centroid strictly from training scenes (zero val leakage)
     mu_train = train_future.float().mean(dim=0, keepdim=True).to(device)
@@ -404,7 +412,7 @@ def train(cfg: Config, resume_from: str | None = None):
     )
 
     print(f"  Train Set : {len(train_ds)} pairs ({len(train_loader)} batches/epoch)")
-    print(f"  Val Set   : {len(val_ds)} pairs ({len(val_loader)} batches, UNSEEN ROADS)")
+    print(f"  Inner-Val : {len(val_ds)} pairs ({len(val_loader)} batches, UNSEEN LOG)")
 
     # 3. Optimizer, Scheduler & Losses
     optimizer = torch.optim.AdamW(
@@ -416,16 +424,16 @@ def train(cfg: Config, resume_from: str | None = None):
         optimizer, T_max=cfg.epochs, eta_min=cfg.lr * 0.05
     )
     reg = SigReg(target_std=cfg.target_std, alpha=cfg.alpha_var, beta=cfg.beta_cov)
-    pred_loss_fn = nn.SmoothL1Loss()
+    pred_loss_fn = nn.MSELoss()
 
     start_epoch = 1
     best_val_r2 = -float("inf")
     is_resuming = resume_from is not None and os.path.exists(resume_from)
     if is_resuming:
         print(f"\n[*] Resuming from: {resume_from}")
-        start_epoch, prev_metrics = load_checkpoint(model, resume_from)
+        start_epoch, prev_metrics = load_checkpoint(model, resume_from, optimizer=optimizer, scheduler=scheduler)
         start_epoch += 1
-        best_val_r2 = prev_metrics.get("val_r2", -float("inf"))
+        best_val_r2 = prev_metrics.get("val_r2", prev_metrics.get("r2_score", -float("inf")))
 
     # 4. Logging
     os.makedirs(cfg.save_dir, exist_ok=True)
@@ -484,6 +492,7 @@ def train(cfg: Config, resume_from: str | None = None):
             "loss_pred":        round(m_tr["loss_pred"], 6),
             "loss_var":         round(m_tr["loss_var"], 6),
             "loss_cov":         round(m_tr["loss_cov"], 6),
+            "lr":               round(current_lr, 8),
             "time_s":           round(elapsed, 4),
         })
 
@@ -496,9 +505,15 @@ def train(cfg: Config, resume_from: str | None = None):
                 "val_centered_rho": m_val["centered_rho"],
                 "val_r2":           m_val["r2_score"],
                 "val_rank":         m_val["effective_rank"],
-            })
+            }, optimizer=optimizer, scheduler=scheduler)
 
-    save_checkpoint(model, os.path.join(cfg.save_dir, "last_model.pt"), cfg.epochs, m_val)
+    save_checkpoint(model, os.path.join(cfg.save_dir, "last_model.pt"), cfg.epochs, {
+        "train_cos":        m_tr["raw_cos"],
+        "val_cos":          m_val["raw_cos"],
+        "val_centered_rho": m_val["centered_rho"],
+        "val_r2":           m_val["r2_score"],
+        "val_rank":         m_val["effective_rank"],
+    }, optimizer=optimizer, scheduler=scheduler)
     total_time = time.time() - t_start
 
     print(f"\n{'='*75}")
@@ -517,7 +532,7 @@ if __name__ == "__main__":
     parser.add_argument("--lr", type=float, default=None, help="Peak learning rate")
     parser.add_argument("--seed", type=int, default=7, help="Global deterministic random seed (default: 7)")
     parser.add_argument("--split_mode", type=str, default="standard", choices=["standard", "three_way"], help="Partition strategy: standard (0-7 train, 8-9 val) or three_way (0-6 train, 7 val, 8-9 test)")
-    parser.add_argument("--use_sweeps", action="store_true", default=True, help="Use 2.0 Hz dense sweeps")
+    parser.add_argument("--use_sweeps", action=argparse.BooleanOptionalAction, default=True, help="Use dense sweeps")
     parser.add_argument("--resume", type=str, default=None, help="Path to checkpoint to resume training from")
     args = parser.parse_args()
 

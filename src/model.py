@@ -134,8 +134,8 @@ class VJEPAEncoder(nn.Module):
         # ViT expects channel-first video: [B, C, T, H, W]
         x = clip.permute(0, 2, 1, 3, 4)   # [B, C, T, H, W]
 
-        # Backbone forward — returns [B, N_tokens, embed_dim]
-        tokens = self.backbone(x)          # [B, 784, 768]
+        # Backbone forward — returns [B, N_tokens, embed_dim] (24*24*4 = 2304 spatiotemporal tokens)
+        tokens = self.backbone(x)          # [B, 2304, 768]
 
         # Mean-pool over all spatial-temporal tokens → one vector per clip
         z = tokens.mean(dim=1)             # [B, 768]
@@ -193,8 +193,20 @@ class VJEPAEncoder(nn.Module):
 
         state = cleaned_state
 
+        # Strict load verification (Finding P0-4)
+        ALLOWED_UNEXPECTED = {
+            "img_mod_embed", "video_mod_embed",
+            "patch_embed_img.proj.weight", "patch_embed_img.proj.bias",
+            "norms_block.0.weight", "norms_block.0.bias",
+            "norms_block.1.weight", "norms_block.1.bias",
+            "norms_block.2.weight", "norms_block.2.bias",
+            "norms_block.3.weight", "norms_block.3.bias",
+        }
         missing, unexpected = self.backbone.load_state_dict(state, strict=False)
-        print(f"  Loaded OK | matched: {len(state) - len(unexpected)}/{len(self.backbone.state_dict())} | missing: {len(missing)} (only non-trainable pos_embed)")
+        unexpected_diff = set(unexpected) - ALLOWED_UNEXPECTED
+        assert not unexpected_diff, f"Unexpected keys in backbone checkpoint: {unexpected_diff}"
+        assert set(missing) <= {"pos_embed"}, f"Missing trainable backbone weights: {missing}"
+        print(f"  Loaded OK | 100% video backbone parameters matched | missing: {missing} (sin/cos buffer)")
 
 
 # ---------------------------------------------------------------------------
@@ -254,11 +266,11 @@ class LatentPredictor(nn.Module):
         )
         self.transformer = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
 
-        # Project back to embed_dim
+        # Project back to embed_dim (predicts residual motion delta_z)
         self.output_proj = nn.Linear(hidden_dim, embed_dim)
-
-        # Layer norm at output for representation stability
-        self.out_norm = nn.LayerNorm(embed_dim)
+        # Zero-initialize final layer so model starts exactly as Copy-the-Past (Finding P0-5)
+        nn.init.zeros_(self.output_proj.weight)
+        nn.init.zeros_(self.output_proj.bias)
 
     def forward(self, z_past: torch.Tensor) -> torch.Tensor:
         """
@@ -266,16 +278,16 @@ class LatentPredictor(nn.Module):
             z_past: [B, embed_dim] or [B, S, embed_dim]
 
         Returns:
-            z_pred: [B, embed_dim] (predicted next latent state)
+            z_pred: [B, embed_dim] (predicted next latent state via residual integration)
         """
         if z_past.dim() == 2:
             # Single-step input: [B, embed_dim] → [B, 1, embed_dim]
             x = z_past.unsqueeze(1)
-            is_single_token = True
+            z_anchor = z_past
         elif z_past.dim() == 3:
             # Temporal sequence input: [B, S, embed_dim]
             x = z_past
-            is_single_token = False
+            z_anchor = z_past[:, -1, :]
         else:
             raise ValueError(f"Expected 2D [B, D] or 3D [B, S, D] tensor, got shape {z_past.shape}")
 
@@ -295,8 +307,12 @@ class LatentPredictor(nn.Module):
         # Read out the final temporal token representation
         x_last = x[:, -1, :]     # [B, hidden_dim]
 
-        # Project back to latent space and normalize
-        z_pred = self.out_norm(self.output_proj(x_last))  # [B, embed_dim]
+        # Compute residual motion displacement delta_z
+        delta_z = self.output_proj(x_last)  # [B, embed_dim]
+
+        # Residual connection: z_pred = z_anchor + delta_z
+        # Eliminates output LayerNorm distortion (Finding P2-2)
+        z_pred = z_anchor + delta_z
         return z_pred
 
 

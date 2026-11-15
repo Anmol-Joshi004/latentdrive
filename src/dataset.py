@@ -145,13 +145,16 @@ class NuScenesLatentDataset(Dataset):
             frames_this_scene = []
 
             if self.use_sweeps:
-                # Traverse fine-grained CAM_FRONT sample_data chain
+                # Traverse fine-grained CAM_FRONT sample_data chain strictly within scene boundary (Finding P3)
                 first_sample = self.nusc.get("sample", scene["first_sample_token"])
+                last_sample = self.nusc.get("sample", scene["last_sample_token"])
                 sd_token = first_sample["data"]["CAM_FRONT"]
                 sd = self.nusc.get("sample_data", sd_token)
 
                 last_timestamp = None
                 while sd:
+                    if sd["timestamp"] > last_sample["timestamp"]:
+                        break
                     img_path = os.path.join(self.dataroot, sd["filename"])
                     t_sec = sd["timestamp"] / 1e6
                     if os.path.exists(img_path):

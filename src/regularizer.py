@@ -1,32 +1,19 @@
 """
-regularizer.py — SigReg / VICReg Anti-Collapse Regulariser
-============================================================
-Prevents dimensional collapse during latent space training.
+regularizer.py — VICReg Variance-Covariance Regulariser
+======================================================
+Variance and covariance regularisation terms based on VICReg (Bardes et al., ICLR 2022).
 
-Collapse = all latent vectors converge to the same point (e.g. all zeros).
-           The prediction loss goes to zero but nothing is learned.
+Properties:
+  1. VARIANCE  — encourages dimension standard deviation to maintain diversity
+  2. COVARIANCE — penalises off-diagonal correlations across dimensions
 
-SigReg enforces two properties on the predicted latent vectors z_pred [B, D]:
+Note: When training a latent predictor on top of frozen pretrained V-JEPA targets,
+representational collapse is prevented by the frozen targets.
+Setting alpha=0.0 and beta=0.0 recovers pure dynamic MSE optimization.
 
-  1. VARIANCE  — each of the D=768 dimensions must have std ≥ 1 across the batch
-                 (every dimension must carry varied information)
-
-  2. COVARIANCE — different dimensions must be uncorrelated
-                 (each dimension should encode something independent)
-
-Together they push the latent distribution toward an isotropic Gaussian N(0, I),
-which is a healthy, spread-out, non-degenerate representation.
-
-Reference: Bardes et al. "VICReg: Variance-Invariance-Covariance Regularization
-           for Self-Supervised Learning" (ICLR 2022).
-           https://arxiv.org/abs/2105.04906
-
-Usage:
-    reg = SigReg(alpha=25.0, beta=1.0)
-    loss_v, loss_c = reg(z_pred)      # just regularise predictions
-    # or regularise both pred and future (symmetric):
-    loss_v, loss_c = reg(z_pred, z_future)
-    total_reg = loss_v + loss_c
+Reference:
+    Bardes et al. "VICReg: Variance-Invariance-Covariance Regularization
+    for Self-Supervised Learning" (ICLR 2022).
 """
 
 import torch
