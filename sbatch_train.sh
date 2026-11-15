@@ -27,6 +27,7 @@ echo "================================================================="
 # Environment setup
 WORK_DIR="/raid/asrivastava/latentdrive"
 DATA_ROOT="/raid/asrivastava/nuscenes"
+export PYTHONNOUSERSITE=1
 mkdir -p "${WORK_DIR}/slurm_logs"
 cd "${WORK_DIR}"
 
@@ -40,17 +41,44 @@ fi
 # Print GPU status
 nvidia-smi
 
-# Execute Residual Predictor Training across 255 NuScenes Scenes
+TOKEN_CACHE="${WORK_DIR}/data/tokens_144_cache_255scenes.pt"
+
+# Roadmap Step 1: Pre-extract 144 spatio-temporal tokens & physical waypoints at 1.5s horizon
+if [ ! -f "${TOKEN_CACHE}" ]; then
+    echo "================================================================="
+    echo "  [Roadmap Step 1] Extracting 144 tokens & 1.5s waypoints across 255 scenes..."
+    echo "================================================================="
+    python scripts/extract_tokens_255.py \
+        --dataroot "${DATA_ROOT}" \
+        --version v1.0-trainval \
+        --output "${TOKEN_CACHE}" \
+        --batch_size 32 \
+        --num_workers 8
+fi
+
+# Roadmap Steps 1 & 2: Train TokenPredictor V2 + TrajectoryDecoder + VelocityProbe
+echo "================================================================="
+echo "  [Roadmap Steps 1 & 2] Training Token Predictor & Trajectory Decoder..."
+echo "================================================================="
 python train.py \
-    --version v1.0-trainval \
+    --model_type token_v2 \
+    --token_cache_path "${TOKEN_CACHE}" \
     --data_root "${DATA_ROOT}" \
-    --epochs 50 \
-    --batch_size 128 \
+    --version v1.0-trainval \
+    --epochs 30 \
+    --batch_size 64 \
     --lr 0.0003 \
     --seed 7
 
-# Run One-Shot Test Set Evaluation
-python eval_test.py
+# Run One-Shot Test Set Evaluation on 43 Held-Out Test Scenes
+echo "================================================================="
+echo "  [Evaluation] Strictly One-Shot Held-Out Test Set Evaluation..."
+echo "================================================================="
+python eval_test.py \
+    --cache_path "${TOKEN_CACHE}" \
+    --ckpt_path "${WORK_DIR}/results/checkpoints/best_model.pt" \
+    --data_root "${DATA_ROOT}" \
+    --version v1.0-trainval
 
 echo "================================================================="
 echo "  Job Complete at: $(date)"

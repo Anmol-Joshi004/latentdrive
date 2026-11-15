@@ -100,6 +100,10 @@ def effective_rank(z: torch.Tensor, eps: float = 1e-8) -> float:
     # We use float32 for SVD stability on MPS
     _, S, _ = torch.linalg.svd(z_centered.float(), full_matrices=False)
 
+    # Numerical guard: constant/zero batch has zero effective rank (Audit Rec H1)
+    if S.sum() < 1e-6:
+        return 1.0
+
     # Normalise to get a probability distribution
     S = S.clamp(min=eps)
     p = S / S.sum()
@@ -232,6 +236,139 @@ def compute_all_metrics(z_pred: torch.Tensor, z_future: torch.Tensor, mu: torch.
         "effective_rank": effective_rank(z_pred),
         "norm_l2_error":  normalized_l2_error(z_pred, z_future),
     }
+
+
+# ---------------------------------------------------------------------------
+# 6. Spatio-Temporal Token Metrics (Step 1 of Master Roadmap)
+# ---------------------------------------------------------------------------
+@torch.no_grad()
+def token_mse_error(pred: torch.Tensor, target: torch.Tensor) -> float:
+    """Mean Squared Error across all spatial-temporal tokens [B, 144, 768]."""
+    return F.mse_loss(pred, target).item()
+
+
+@torch.no_grad()
+def token_smooth_l1_error(pred: torch.Tensor, target: torch.Tensor, beta: float = 1.0) -> float:
+    """Smooth L1 (Huber) error across tokens [B, 144, 768]."""
+    return F.smooth_l1_loss(pred, target, beta=beta).item()
+
+
+@torch.no_grad()
+def token_r2_score(pred: torch.Tensor, target: torch.Tensor, mu: torch.Tensor | None = None, eps: float = 1e-8) -> float:
+    """
+    R^2 Variance Explained across all spatial-temporal tokens relative to training centroid mu.
+    Args:
+        pred:   [B, 144, 768]
+        target: [B, 144, 768]
+        mu:     [1, 144, 768] or [1, 1, 768]
+    """
+    if mu is None:
+        mu = target.mean(dim=0, keepdim=True)
+    ss_res = torch.sum((target - pred) ** 2)
+    ss_tot = torch.sum((target - mu) ** 2) + eps
+    r2 = 1.0 - (ss_res / ss_tot)
+    return r2.item()
+
+
+def token_variance_loss(pred: torch.Tensor, target_std: float = 0.05, eps: float = 1e-4) -> torch.Tensor:
+    """
+    Hinge regularizer on the standard deviation across spatial tokens to prevent collapse to a uniform blur.
+    Args:
+        pred: [B, 144, 768]
+    """
+    std = torch.sqrt(pred.var(dim=1) + eps)  # [B, 768]
+    loss = torch.mean(F.relu(target_std - std))
+    return loss
+
+
+# ---------------------------------------------------------------------------
+# 7. Metric Physical Trajectory Metrics (Step 2 of Master Roadmap)
+# ---------------------------------------------------------------------------
+@torch.no_grad()
+def compute_ade(pred_waypoints: torch.Tensor, gt_waypoints: torch.Tensor) -> float:
+    """
+    Average Displacement Error (ADE) in physical meters over all future steps K=3.
+    Args:
+        pred_waypoints: [B, K, 2] (meters: [x_long, y_lat])
+        gt_waypoints:   [B, K, 2] (meters: [x_long, y_lat])
+    Returns:
+        float: mean Euclidean error in meters across all timesteps
+    """
+    dists = torch.norm(pred_waypoints - gt_waypoints, dim=-1)  # [B, K]
+    return dists.mean().item()
+
+
+@torch.no_grad()
+def compute_fde(pred_waypoints: torch.Tensor, gt_waypoints: torch.Tensor) -> float:
+    """
+    Final Displacement Error (FDE) in physical meters at the final 1.5s horizon (k=3).
+    Args:
+        pred_waypoints: [B, K, 2]
+        gt_waypoints:   [B, K, 2]
+    Returns:
+        float: Euclidean error in meters at step K
+    """
+    dists = torch.norm(pred_waypoints[:, -1, :] - gt_waypoints[:, -1, :], dim=-1)  # [B]
+    return dists.mean().item()
+
+
+@torch.no_grad()
+def compute_trajectory_metrics(pred_waypoints: torch.Tensor, gt_waypoints: torch.Tensor) -> dict:
+    """Returns both ADE and FDE in physical meters."""
+    return {
+        "ade": compute_ade(pred_waypoints, gt_waypoints),
+        "fde": compute_fde(pred_waypoints, gt_waypoints),
+    }
+
+
+def constant_velocity_trajectory(
+    speeds: torch.Tensor,
+    yaw_rates: torch.Tensor,
+    dt: float = 0.5,
+    num_steps: int = 3,
+) -> torch.Tensor:
+    """
+    Generates Constant-Velocity (CV) inertia trajectory waypoints in anchor ego coordinates.
+    dx(t) = v * cos(theta(t)) * dt
+    dy(t) = v * sin(theta(t)) * dt
+    Args:
+        speeds:    [B] forward speed v_x (m/s)
+        yaw_rates: [B] yaw rate omega_z (rad/s)
+        dt:        time step in seconds (0.5s)
+        num_steps: number of future waypoints (3 -> 0.5s, 1.0s, 1.5s)
+    Returns:
+        waypoints: [B, num_steps, 2] (meters: [x_long, y_lat])
+    """
+    B = speeds.shape[0]
+    device = speeds.device
+    waypoints = torch.zeros(B, num_steps, 2, device=device)
+
+    curr_x = torch.zeros(B, device=device)
+    curr_y = torch.zeros(B, device=device)
+    curr_yaw = torch.zeros(B, device=device)
+
+    for k in range(num_steps):
+        curr_yaw = curr_yaw + yaw_rates * dt
+        curr_x = curr_x + speeds * torch.cos(curr_yaw) * dt
+        curr_y = curr_y + speeds * torch.sin(curr_yaw) * dt
+        waypoints[:, k, 0] = curr_x
+        waypoints[:, k, 1] = curr_y
+
+    return waypoints
+
+
+def mean_trajectory_baseline(train_waypoints: torch.Tensor, num_samples: int) -> torch.Tensor:
+    """
+    Mean Trajectory (Dataset Centroid) baseline in trajectory space.
+    Repeats the average training waypoints across test samples.
+    Args:
+        train_waypoints: [N_train, K, 2]
+        num_samples:     number of test samples
+    Returns:
+        [num_samples, K, 2]
+    """
+    mean_wp = train_waypoints.mean(dim=0, keepdim=True)  # [1, K, 2]
+    return mean_wp.expand(num_samples, -1, -1)
 
 
 # ---------------------------------------------------------------------------

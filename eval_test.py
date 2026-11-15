@@ -18,6 +18,7 @@ import hashlib
 import subprocess
 import torch
 import torch.nn as nn
+import numpy as np
 from nuscenes.nuscenes import NuScenes
 
 _PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -25,14 +26,23 @@ sys.path.insert(0, _PROJECT_ROOT)
 
 from src.splits import get_mini_splits, get_trainval_splits
 from src.common import validate_cache, get_device, set_seed
-from src.model import LatentPredictor
+from src.model import LatentPredictor, TokenPredictor, TrajectoryDecoder, VelocityProbe
 from src.metrics import (
     cosine_similarity,
     centered_cosine_similarity,
     r2_score_latent,
     normalized_l2_error,
     effective_rank,
+    token_mse_error,
+    token_smooth_l1_error,
+    token_r2_score,
+    compute_ade,
+    compute_fde,
+    constant_velocity_trajectory,
+    mean_trajectory_baseline,
 )
+from scipy.stats import pearsonr
+from sklearn.linear_model import Ridge
 
 
 def get_git_revision_hash() -> str:
@@ -84,20 +94,28 @@ def evaluate_test_set(
 
     # 1. Load and validate cache
     cache = torch.load(cache_path, map_location="cpu")
-    validate_cache(cache)
+    is_token_v2 = ("tokens_past" in cache) or (torch.load(ckpt_path, map_location="cpu").get("model_type") == "token_v2")
+
+    if not is_token_v2:
+        validate_cache(cache)
 
     scene_names = cache["scene_names"]
-    z_past = cache["z_past"]
-    z_future = cache["z_future"]
-    dt = cache.get("dt", 0.0843)
+    dt = cache.get("dt", 0.5)
+    horizon_s = cache.get("horizon_s", 1.5)
     clip_len = cache.get("clip_len", 8)
-    lookahead_s = dt * clip_len
+    lookahead_s = horizon_s if is_token_v2 else (dt * clip_len)
 
-    print(f"  Cache Provenance: Model={cache.get('model_id')} | dt={dt:.4f}s | Step={lookahead_s:.2f}s lookahead")
+    print(f"  Cache Provenance: Model={cache.get('model_id')} | dt={dt:.4f}s | Step={lookahead_s:.2f}s lookahead | Mode={'Token V2' if is_token_v2 else 'Single Vector'}")
 
     # 2. Resolve log-disjoint splits
-    nusc = NuScenes(version=version, dataroot=data_root, verbose=False)
-    split_info = get_mini_splits(nusc) if "mini" in version else get_trainval_splits(nusc, dataroot=data_root)
+    splits_cached = os.path.join(os.path.dirname(cache_path), "splits_trainval_255.json")
+    if "255" in os.path.basename(cache_path) and os.path.exists(splits_cached):
+        with open(splits_cached) as f:
+            split_info = json.load(f)
+        print(f"  [Splits Resolver] Loaded pre-computed log-disjoint splits from: {splits_cached}")
+    else:
+        nusc = NuScenes(version=version, dataroot=data_root, verbose=False)
+        split_info = get_mini_splits(nusc) if "mini" in version else get_trainval_splits(nusc, dataroot=data_root)
 
     train_scenes = set(split_info["train"])
     test_scenes  = set(split_info["test"])
@@ -110,19 +128,202 @@ def evaluate_test_set(
     train_mask = torch.tensor([s in train_scenes for s in scene_names], dtype=torch.bool)
     test_mask  = torch.tensor([s in test_scenes for s in scene_names], dtype=torch.bool)
 
-    tr_past, tr_future     = z_past[train_mask], z_future[train_mask]
-    test_past, test_future = z_past[test_mask], z_future[test_mask]
-
-    print(f"\n[Data Partitioning]")
-    print(f"  Training Pairs   : {len(tr_past)} pairs across {len(train_scenes)} scenes")
-    print(f"  Test Pairs       : {len(test_past)} pairs across {len(test_scenes)} scenes")
-
-    # 3. Compute training centroid strictly on training scenes
-    mu_train = tr_future.float().mean(dim=0, keepdim=True)
-
-    # 4. Load predictor only (fast, lightweight, no unnecessary encoder load)
     ckpt = torch.load(ckpt_path, map_location="cpu")
-    predictor = LatentPredictor(embed_dim=768, hidden_dim=512, num_layers=3, num_heads=8).to(device)
+
+    if is_token_v2:
+        # =====================================================================
+        # TOKEN V2 EVALUATION (Steps 1 & 2 Roadmap)
+        # =====================================================================
+        tokens_past   = cache["tokens_past"].float()
+        tokens_future = cache["tokens_future"].float()
+        waypoints     = cache["waypoints"]
+        ego_speed     = cache["ego_speed"]
+        ego_yaw_rate  = cache["ego_yaw_rate"]
+
+        tr_past, tr_future = tokens_past[train_mask], tokens_future[train_mask]
+        te_past, te_future = tokens_past[test_mask], tokens_future[test_mask]
+
+        tr_wps, te_wps = waypoints[train_mask], waypoints[test_mask]
+        te_speeds, te_yaw_rates = ego_speed[test_mask], ego_yaw_rate[test_mask]
+
+        print(f"\n[Data Partitioning]")
+        print(f"  Training Pairs   : {len(tr_past)} pairs across {len(train_scenes)} scenes")
+        print(f"  Test Pairs       : {len(te_past)} pairs across {len(test_scenes)} scenes (HELD-OUT)")
+
+        # Compute training centroid strictly on training scenes
+        mu_train = tr_future.mean(dim=0, keepdim=True)
+
+        # Load TokenPredictor, TrajectoryDecoder, VelocityProbe
+        model_cfg = ckpt.get("config", {})
+        predictor = TokenPredictor(
+            in_dim=model_cfg.get("embed_dim", 768),
+            hidden_dim=model_cfg.get("predictor_hidden_dim", 384),
+            depth=model_cfg.get("predictor_depth", 6),
+            num_heads=model_cfg.get("predictor_heads", 12),
+        ).to(device)
+        predictor.load_state_dict(ckpt["predictor"], strict=True)
+        predictor.eval()
+
+        trajectory_decoder = TrajectoryDecoder(
+            in_dim=model_cfg.get("embed_dim", 768),
+            num_waypoints=model_cfg.get("num_waypoints", 3),
+        ).to(device)
+        trajectory_decoder.load_state_dict(ckpt["trajectory_decoder"], strict=True)
+        trajectory_decoder.eval()
+
+        velocity_probe = VelocityProbe(
+            in_dim=model_cfg.get("embed_dim", 768),
+        ).to(device)
+        velocity_probe.load_state_dict(ckpt["velocity_probe"], strict=True)
+        velocity_probe.eval()
+
+        # Inference on Test Set
+        with torch.no_grad():
+            te_pred_tokens = predictor(te_past.to(device)).cpu()
+            te_pred_wps    = trajectory_decoder(te_pred_tokens.to(device)).cpu()
+            te_pred_vel    = velocity_probe(te_pred_tokens.mean(dim=1).to(device)).cpu()
+
+        # 1. Latent Token Baselines & Model
+        # A) Predict-the-Mean
+        b_mean_pred = mu_train.expand_as(te_future)
+        mse_mean    = token_mse_error(b_mean_pred, te_future)
+        l1_mean     = token_smooth_l1_error(b_mean_pred, te_future)
+        r2_mean     = token_r2_score(b_mean_pred, te_future, mu=mu_train)
+
+        # B) Copy-the-Past (Static Car)
+        mse_copy = token_mse_error(te_past, te_future)
+        l1_copy  = token_smooth_l1_error(te_past, te_future)
+        r2_copy  = token_r2_score(te_past, te_future, mu=mu_train)
+
+        # C) Scalar Shrinkage (Optimal lambda fitted on train)
+        x_tr = (tr_past - mu_train).reshape(len(tr_past), -1)
+        y_tr = (tr_future - mu_train).reshape(len(tr_future), -1)
+        lambda_star = float(((x_tr * y_tr).sum() / ((x_tr ** 2).sum() + 1e-8)).item())
+        pred_shrink = mu_train + lambda_star * (te_past - mu_train)
+        mse_shrink  = token_mse_error(pred_shrink, te_future)
+        l1_shrink   = token_smooth_l1_error(pred_shrink, te_future)
+        r2_shrink   = token_r2_score(pred_shrink, te_future, mu=mu_train)
+
+        # D) Token Ridge (Per-token linear regression with L2 regularization)
+        # Reshape to 2D pooled token representation for Ridge fit
+        x_tr_pooled = tr_past.mean(dim=1).numpy()
+        y_tr_pooled = tr_future.mean(dim=1).numpy()
+        x_te_pooled = te_past.mean(dim=1).numpy()
+        y_te_pooled = te_future.mean(dim=1).numpy()
+
+        ridge = Ridge(alpha=100.0)
+        ridge.fit(x_tr_pooled, y_tr_pooled)
+        pred_ridge_pooled = torch.from_numpy(ridge.predict(x_te_pooled)).float()
+        r2_ridge = r2_score_latent(pred_ridge_pooled, torch.from_numpy(y_te_pooled).float(), mu=mu_train.mean(dim=1))
+        mse_ridge = float(np.mean((pred_ridge_pooled.numpy() - y_te_pooled) ** 2))
+
+        # E) TokenPredictor V2 (Ours)
+        mse_pred = token_mse_error(te_pred_tokens, te_future)
+        l1_pred  = token_smooth_l1_error(te_pred_tokens, te_future)
+        r2_pred  = token_r2_score(te_pred_tokens, te_future, mu=mu_train)
+
+        # 2. Metric Physical Trajectory Baselines & Model (ADE / FDE in meters)
+        # Static Car (Zero Motion)
+        wps_zero = torch.zeros_like(te_wps)
+        ade_zero = compute_ade(wps_zero, te_wps)
+        fde_zero = compute_fde(wps_zero, te_wps)
+
+        # Mean Trajectory
+        wps_mean = mean_trajectory_baseline(tr_wps, len(te_wps))
+        ade_mean = compute_ade(wps_mean, te_wps)
+        fde_mean = compute_fde(wps_mean, te_wps)
+
+        # Constant Velocity (Ego Odometry)
+        wps_cv = constant_velocity_trajectory(te_speeds, te_yaw_rates, dt=dt, num_steps=3)
+        ade_cv = compute_ade(wps_cv, te_wps)
+        fde_cv = compute_fde(wps_cv, te_wps)
+
+        # LatentDrive Trajectory Decoder (Ours)
+        ade_pred = compute_ade(te_pred_wps, te_wps)
+        fde_pred = compute_fde(te_pred_wps, te_wps)
+
+        # 3. Velocity Probe Evaluation
+        gt_speeds = te_speeds.numpy()
+        pred_speeds = te_pred_vel[:, 0].numpy()
+        speed_corr = float(pearsonr(gt_speeds, pred_speeds)[0]) if np.std(gt_speeds) > 1e-4 and np.std(pred_speeds) > 1e-4 else 0.0
+        speed_mse  = float(np.mean((gt_speeds - pred_speeds) ** 2))
+
+        gt_yaw = te_yaw_rates.numpy()
+        pred_yaw = te_pred_vel[:, 1].numpy()
+        yaw_corr = float(pearsonr(gt_yaw, pred_yaw)[0]) if np.std(gt_yaw) > 1e-4 and np.std(pred_yaw) > 1e-4 else 0.0
+        yaw_mse  = float(np.mean((gt_yaw - pred_yaw) ** 2))
+
+        # Print Publication Tables
+        print(f"\n{'='*78}")
+        print(f"  HELD-OUT TEST SET BENCHMARK (1.5s Horizon | N = {len(te_past)} pairs)")
+        print(f"{'='*78}")
+        print(f"\n--- 1. SPATIAL LATENT TOKEN SPACE (144 tokens x 768-D) ---")
+        print(f"{'Method':<28} | {'Token MSE':<10} | {'Smooth L1':<10} | {'Token R²':<10}")
+        print("-" * 66)
+        print(f"{'Predict-the-Mean':<28} | {mse_mean:<10.6f} | {l1_mean:<10.6f} | {r2_mean:<10.4f}")
+        print(f"{'Copy-the-Past (Static)':<28} | {mse_copy:<10.6f} | {l1_copy:<10.6f} | {r2_copy:<10.4f}")
+        print(f"{'Scalar Shrinkage (λ*=' + f'{lambda_star:.3f})':<28} | {mse_shrink:<10.6f} | {l1_shrink:<10.6f} | {r2_shrink:<10.4f}")
+        print(f"{'Linear Ridge (α=100)':<28} | {mse_ridge:<10.6f} | {'N/A':<10} | {r2_ridge:<10.4f}")
+        print(f"{'TokenPredictor V2 (Ours)':<28} | {mse_pred:<10.6f} | {l1_pred:<10.6f} | {r2_pred:<10.4f}")
+        print("-" * 66)
+
+        print(f"\n--- 2. METRIC PHYSICAL TRAJECTORY SPACE (K=3 waypoints at 0.5s, 1.0s, 1.5s) ---")
+        print(f"{'Method':<28} | {'ADE (meters)':<14} | {'FDE (meters)':<14}")
+        print("-" * 62)
+        print(f"{'Static Car (Zero Motion)':<28} | {ade_zero:<14.2f} | {fde_zero:<14.2f}")
+        print(f"{'Mean Trajectory':<28} | {ade_mean:<14.2f} | {fde_mean:<14.2f}")
+        print(f"{'Constant Velocity (Odometry)':<28} | {ade_cv:<14.2f} | {fde_cv:<14.2f}")
+        print(f"{'TrajectoryDecoder (Ours)':<28} | {ade_pred:<14.2f} | {fde_pred:<14.2f}")
+        print("-" * 62)
+
+        print(f"\n--- 3. VEHICLE DYNAMICS PROBE ---")
+        print(f"  Forward Speed v_x   : MSE = {speed_mse:.4f} (m/s)², Pearson r = {speed_corr:.4f}")
+        print(f"  Steering Yaw Rate ω : MSE = {yaw_mse:.6f} (rad/s)², Pearson r = {yaw_corr:.4f}")
+        print(f"{'='*78}\n")
+
+        # Save Report JSON
+        results_dir = os.path.join(_PROJECT_ROOT, "results")
+        os.makedirs(results_dir, exist_ok=True)
+        report_path = os.path.join(results_dir, "test_metrics_token_v2.json")
+        report = {
+            "model_type": "token_v2",
+            "git_hash": git_hash,
+            "checkpoint_sha256": ckpt_sha256,
+            "epoch": ckpt.get("epoch"),
+            "horizon_seconds": 1.5,
+            "test_scenes": sorted(list(test_scenes)),
+            "n_test_pairs": len(te_past),
+            "latent_token_metrics": {
+                "predict_the_mean": {"mse": round(mse_mean, 6), "smooth_l1": round(l1_mean, 6), "r2": round(r2_mean, 4)},
+                "copy_the_past": {"mse": round(mse_copy, 6), "smooth_l1": round(l1_copy, 6), "r2": round(r2_copy, 4)},
+                "scalar_shrinkage": {"mse": round(mse_shrink, 6), "smooth_l1": round(l1_shrink, 6), "r2": round(r2_shrink, 4), "lambda": round(lambda_star, 4)},
+                "linear_ridge": {"mse": round(mse_ridge, 6), "r2": round(r2_ridge, 4)},
+                "token_predictor_v2": {"mse": round(mse_pred, 6), "smooth_l1": round(l1_pred, 6), "r2": round(r2_pred, 4)},
+            },
+            "trajectory_metrics_meters": {
+                "static_car": {"ade": round(ade_zero, 3), "fde": round(fde_zero, 3)},
+                "mean_trajectory": {"ade": round(ade_mean, 3), "fde": round(fde_mean, 3)},
+                "constant_velocity": {"ade": round(ade_cv, 3), "fde": round(fde_cv, 3)},
+                "trajectory_decoder": {"ade": round(ade_pred, 3), "fde": round(fde_pred, 3)},
+            },
+            "velocity_probe": {
+                "speed_mse": round(speed_mse, 4), "speed_pearson_r": round(speed_corr, 4),
+                "yaw_rate_mse": round(yaw_mse, 6), "yaw_rate_pearson_r": round(yaw_corr, 4),
+            },
+        }
+        with open(report_path, "w") as f:
+            json.dump(report, f, indent=2)
+        print(f"[+] Saved authoritative test report to: {report_path}")
+        return
+
+    # Legacy 1-vector path
+    model_cfg = ckpt.get("config", {})
+    predictor = LatentPredictor(
+        embed_dim=model_cfg.get("embed_dim", 768),
+        hidden_dim=model_cfg.get("hidden_dim", 512),
+        num_layers=model_cfg.get("num_layers", 3),
+        num_heads=model_cfg.get("num_heads", 4),
+    ).to(device)
     predictor.load_state_dict(ckpt["predictor"], strict=True)
     predictor.eval()
 

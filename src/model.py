@@ -28,6 +28,7 @@ Input / Output shapes (all using B = batch size, D = latent dim)
 import sys
 import os
 from functools import partial
+import numpy as np
 
 import torch
 import torch.nn as nn
@@ -35,12 +36,16 @@ import torch.nn as nn
 # ---------------------------------------------------------------------------
 # Make the local V-JEPA 2 source importable
 # ---------------------------------------------------------------------------
-_VJEPA2_ROOT = os.path.join(
-    os.path.dirname(__file__), "..", "..", "vjepa2_official"
-)
-_VJEPA2_ROOT = os.path.abspath(_VJEPA2_ROOT)
-if _VJEPA2_ROOT not in sys.path:
-    sys.path.insert(0, _VJEPA2_ROOT)
+_VJEPA2_CANDIDATES = [
+    os.path.join(os.path.dirname(__file__), "..", "..", "vjepa2_official"),
+    os.path.join(os.path.dirname(__file__), "..", "vjepa2_official"),
+    "/raid/asrivastava/vjepa2_official",
+]
+for _candidate in _VJEPA2_CANDIDATES:
+    _candidate_abs = os.path.abspath(_candidate)
+    if os.path.isdir(_candidate_abs) and _candidate_abs not in sys.path:
+        sys.path.insert(0, _candidate_abs)
+        break
 
 from src.models.vision_transformer import VisionTransformer  # noqa: E402
 
@@ -140,6 +145,37 @@ class VJEPAEncoder(nn.Module):
         # Mean-pool over all spatial-temporal tokens → one vector per clip
         z = tokens.mean(dim=1)             # [B, 768]
         return z
+
+    def forward_tokens(
+        self,
+        clip: torch.Tensor,
+        pool_spatial: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """
+        Extracts both the spatial token grid (144 tokens) and the global pooled vector (1 vector).
+
+        Args:
+            clip: [B, T=8, C=3, H=384, W=384]
+            pool_spatial: if True, average-pools 24x24 spatial patches to 6x6 (144 tokens total)
+
+        Returns:
+            tokens: [B, 144, 768] (or [B, 2304, 768] if not pooled)
+            z_pooled: [B, 768] (global clip vector)
+        """
+        B, T, C, H, W = clip.shape
+        x = clip.permute(0, 2, 1, 3, 4)
+        raw_tokens = self.backbone(x)   # [B, 2304, 768]
+        z_pooled = raw_tokens.mean(dim=1)  # [B, 768]
+
+        if pool_spatial:
+            # Reshape: [B, T'=4, H_cells=6, H_patch=4, W_cells=6, W_patch=4, 768]
+            grid = raw_tokens.view(B, 4, 6, 4, 6, 4, 768)
+            # Spatially pool 4x4 patches -> [B, 4, 6, 6, 768] -> [B, 144, 768]
+            tokens = grid.mean(dim=(3, 5)).view(B, 144, 768)
+        else:
+            tokens = raw_tokens
+
+        return tokens, z_pooled
 
     def load_pretrained_weights(self, ckpt_path: str):
         """
@@ -244,6 +280,9 @@ class LatentPredictor(nn.Module):
         super().__init__()
         self.embed_dim = embed_dim
         self.hidden_dim = hidden_dim
+        self.num_layers = num_layers
+        self.num_heads = num_heads
+        self.dropout = dropout
         self.max_seq_len = max_seq_len
 
         # Project input latents to hidden_dim
@@ -337,10 +376,22 @@ class LatentWorldModel(nn.Module):
         num_layers  : predictor Transformer layers (default 3)
     """
 
-    def __init__(self, embed_dim: int = 768, hidden_dim: int = 512, num_layers: int = 3, encoder_ckpt: str | None = None):
+    def __init__(
+        self,
+        embed_dim: int = 768,
+        hidden_dim: int = 512,
+        num_layers: int = 3,
+        num_heads: int = 4,
+        encoder_ckpt: str | None = None,
+    ):
         super().__init__()
         self.encoder = VJEPAEncoder(ckpt_path=encoder_ckpt)
-        self.predictor = LatentPredictor(embed_dim=embed_dim, hidden_dim=hidden_dim, num_layers=num_layers)
+        self.predictor = LatentPredictor(
+            embed_dim=embed_dim,
+            hidden_dim=hidden_dim,
+            num_layers=num_layers,
+            num_heads=num_heads,
+        )
 
     def forward(
         self,
@@ -380,6 +431,294 @@ class LatentWorldModel(nn.Module):
 
     def num_total_params(self) -> int:
         return sum(p.numel() for p in self.parameters())
+
+
+# ---------------------------------------------------------------------------
+# 4. 3D Sin-Cos Positional Embedding (V-JEPA Predictor standard)
+# ---------------------------------------------------------------------------
+def get_1d_sincos_pos_embed_from_grid(embed_dim: int, pos: np.ndarray) -> np.ndarray:
+    """Computes 1D sin-cos positional embedding for an array of coordinate positions."""
+    assert embed_dim % 2 == 0, f"embed_dim must be divisible by 2, got {embed_dim}"
+    omega = np.arange(embed_dim // 2, dtype=float)
+    omega /= embed_dim / 2.0
+    omega = 1.0 / (10000.0 ** omega)
+
+    pos = pos.reshape(-1)
+    out = np.einsum("m,d->md", pos, omega)
+
+    emb_sin = np.sin(out)
+    emb_cos = np.cos(out)
+    return np.concatenate([emb_sin, emb_cos], axis=1)
+
+
+def get_3d_sincos_pos_embed(
+    embed_dim: int,
+    grid_size: int = 6,
+    grid_depth: int = 4,
+) -> np.ndarray:
+    """
+    Computes 3D sin-cos positional embedding for spatio-temporal token grids.
+    Matches Meta's VisionTransformerPredictor formulation:
+      - Temporal depth: grid_depth (e.g. 4 tubelets for 8 frames with tubelet_size=2)
+      - Spatial grid  : grid_size x grid_size (e.g. 6 x 6 after spatial pooling)
+    Returns:
+      pos_embed: [grid_depth * grid_size * grid_size, embed_dim] -> [144, embed_dim]
+    """
+    grid_d = np.arange(grid_depth, dtype=float)
+    grid_h = np.arange(grid_size, dtype=float)
+    grid_w = np.arange(grid_size, dtype=float)
+    grid_h, grid_d, grid_w = np.meshgrid(grid_h, grid_d, grid_w)
+
+    h_embed_dim = embed_dim // 4
+    w_embed_dim = embed_dim // 4
+    d_embed_dim = embed_dim // 2
+
+    emb_h = get_1d_sincos_pos_embed_from_grid(h_embed_dim, grid_h)
+    emb_w = get_1d_sincos_pos_embed_from_grid(w_embed_dim, grid_w)
+    emb_d = get_1d_sincos_pos_embed_from_grid(d_embed_dim, grid_d)
+
+    pos_embed = np.concatenate([emb_d, emb_h, emb_w], axis=1)[:, :embed_dim]
+    return pos_embed
+
+
+# ---------------------------------------------------------------------------
+# 5. TokenPredictor (Step 1 of Master Roadmap)
+# ---------------------------------------------------------------------------
+class TokenPredictor(nn.Module):
+    """
+    Spatio-Temporal Token Grid Predictor based on Meta's VisionTransformerPredictor.
+    Preserves 144 spatial tokens (4 temporal tubelets x 6 x 6 spatial grid)
+    to enable attention across objects, lane boundaries, and dynamic obstacles.
+
+    Architecture:
+      - Linear projection: embed_dim (768) -> predictor_embed_dim (384)
+      - Fixed 3D sin-cos spatio-temporal positional encoding [1, 144, 384]
+      - 6 x TransformerEncoderLayer (Pre-LN, 12 heads, d_ff=1536, GELU)
+      - LayerNorm(384)
+      - Output linear projection: 384 -> 768, ZERO-INITIALIZED
+      - Residual connection: X_pred = X_past + delta_X
+
+    Guarantee: At epoch 0 step 0, delta_X = 0, so the model mathematically matches
+    the Copy-the-Past identity baseline with zero degradation.
+    """
+
+    def __init__(
+        self,
+        in_dim: int = 768,
+        hidden_dim: int = 384,
+        depth: int = 6,
+        num_heads: int = 12,
+        mlp_ratio: float = 4.0,
+        grid_size: int = 6,
+        grid_depth: int = 4,
+        dropout: float = 0.0,
+    ):
+        super().__init__()
+        self.in_dim = in_dim
+        self.hidden_dim = hidden_dim
+        self.depth = depth
+        self.num_heads = num_heads
+        self.num_tokens = grid_depth * grid_size * grid_size
+
+        self.in_proj = nn.Linear(in_dim, hidden_dim)
+
+        pe = get_3d_sincos_pos_embed(hidden_dim, grid_size=grid_size, grid_depth=grid_depth)
+        self.register_buffer("pos_embed", torch.from_numpy(pe).float().unsqueeze(0))
+
+        encoder_layer = nn.TransformerEncoderLayer(
+            d_model=hidden_dim,
+            nhead=num_heads,
+            dim_feedforward=int(hidden_dim * mlp_ratio),
+            dropout=dropout,
+            activation="gelu",
+            batch_first=True,
+            norm_first=True,
+        )
+        self.transformer = nn.TransformerEncoder(encoder_layer, num_layers=depth)
+        self.norm = nn.LayerNorm(hidden_dim, eps=1e-6)
+        self.out_proj = nn.Linear(hidden_dim, in_dim)
+
+        # Zero-initialize final projection to start as perfect identity
+        nn.init.zeros_(self.out_proj.weight)
+        nn.init.zeros_(self.out_proj.bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        Args:
+            x: [B, 144, 768] past token grid
+        Returns:
+            pred: [B, 144, 768] predicted future token grid
+        """
+        h = self.in_proj(x) + self.pos_embed
+        h = self.transformer(h)
+        h = self.norm(h)
+        delta = self.out_proj(h)
+        return x + delta
+
+
+# ---------------------------------------------------------------------------
+# 6. TrajectoryDecoder (Step 2 of Master Roadmap)
+# ---------------------------------------------------------------------------
+class TrajectoryDecoder(nn.Module):
+    """
+    Decodes physical ego-vehicle waypoints (x, y) in meters from the predicted
+    spatio-temporal token grid representation.
+
+    Architecture:
+      - K learnable waypoint query embeddings [K=3, embed_dim]
+        corresponding to t + 0.5s, t + 1.0s, and t + 1.5s
+      - Multi-head Cross-Attention: queries attend over the 144 spatio-temporal tokens
+      - LayerNorm + 2-layer MLP projection to [x_longitudinal, y_lateral] (meters)
+    """
+
+    def __init__(
+        self,
+        in_dim: int = 768,
+        num_waypoints: int = 3,
+        num_heads: int = 8,
+        mlp_hidden: int = 256,
+    ):
+        super().__init__()
+        self.num_waypoints = num_waypoints
+        self.query_embed = nn.Parameter(torch.randn(1, num_waypoints, in_dim) * 0.02)
+        self.cross_attn = nn.MultiheadAttention(
+            embed_dim=in_dim,
+            num_heads=num_heads,
+            batch_first=True,
+        )
+        self.norm = nn.LayerNorm(in_dim, eps=1e-6)
+        self.mlp = nn.Sequential(
+            nn.Linear(in_dim, mlp_hidden),
+            nn.GELU(),
+            nn.Linear(mlp_hidden, 2),
+        )
+
+    def forward(self, tokens: torch.Tensor) -> torch.Tensor:
+        """
+        Args:
+            tokens: [B, 144, 768] predicted future tokens (or past tokens for ablation)
+        Returns:
+            waypoints: [B, 3, 2] metric waypoints [x_long, y_lat] in meters
+        """
+        B = tokens.shape[0]
+        queries = self.query_embed.expand(B, -1, -1)
+        attn_out, _ = self.cross_attn(query=queries, key=tokens, value=tokens)
+        h = self.norm(queries + attn_out)
+        waypoints = self.mlp(h)
+        return waypoints
+
+
+# ---------------------------------------------------------------------------
+# 7. VelocityProbe (Step 2 of Master Roadmap)
+# ---------------------------------------------------------------------------
+class VelocityProbe(nn.Module):
+    """
+    Decodes vehicle forward speed v_x (m/s) and steering yaw rate omega_z (rad/s)
+    from global pooled representations.
+    """
+
+    def __init__(self, in_dim: int = 768, hidden_dim: int = 256):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(in_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim, eps=1e-6),
+            nn.GELU(),
+            nn.Linear(hidden_dim, 2),
+        )
+
+    def forward(self, z: torch.Tensor) -> torch.Tensor:
+        """
+        Args:
+            z: [B, 768] global pooled representation
+        Returns:
+            vel: [B, 2] -> [v_x (m/s), omega_z (rad/s)]
+        """
+        return self.net(z)
+
+
+# ---------------------------------------------------------------------------
+# 8. LatentWorldModelV2 (Combined Model for Steps 1 & 2)
+# ---------------------------------------------------------------------------
+class LatentWorldModelV2(nn.Module):
+    """
+    LatentDrive World Model V2:
+      1. Frozen VJEPAEncoder (outputs 144 tokens [B, 144, 768] and global [B, 768])
+      2. Trainable TokenPredictor (predicts future tokens [B, 144, 768])
+      3. Trainable TrajectoryDecoder (decodes [B, 3, 2] waypoints from predicted tokens)
+      4. Trainable VelocityProbe (decodes [B, 2] velocity from predicted global vector)
+    """
+
+    def __init__(
+        self,
+        embed_dim: int = 768,
+        predictor_hidden_dim: int = 384,
+        predictor_depth: int = 6,
+        predictor_heads: int = 12,
+        num_waypoints: int = 3,
+        encoder_ckpt: str | None = None,
+    ):
+        super().__init__()
+        self.encoder = VJEPAEncoder(ckpt_path=encoder_ckpt)
+        self.predictor = TokenPredictor(
+            in_dim=embed_dim,
+            hidden_dim=predictor_hidden_dim,
+            depth=predictor_depth,
+            num_heads=predictor_heads,
+        )
+        self.trajectory_decoder = TrajectoryDecoder(
+            in_dim=embed_dim,
+            num_waypoints=num_waypoints,
+        )
+        self.velocity_probe = VelocityProbe(
+            in_dim=embed_dim,
+        )
+
+    def forward_from_tokens(
+        self,
+        tokens_past: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """
+        Fast forward path directly operating on pre-extracted cached tokens.
+        Args:
+            tokens_past: [B, 144, 768]
+        Returns:
+            tokens_pred:    [B, 144, 768]
+            waypoints_pred: [B, 3, 2]
+            velocity_pred:  [B, 2]
+        """
+        tokens_pred = self.predictor(tokens_past)
+        waypoints_pred = self.trajectory_decoder(tokens_pred)
+        z_pred_pooled = tokens_pred.mean(dim=1)
+        velocity_pred = self.velocity_probe(z_pred_pooled)
+        return tokens_pred, waypoints_pred, velocity_pred
+
+    def forward(
+        self,
+        past_clip: torch.Tensor,
+        future_clip: torch.Tensor,
+    ):
+        """
+        End-to-end forward from video clips.
+        Args:
+            past_clip:   [B, 8, 3, 384, 384]
+            future_clip: [B, 8, 3, 384, 384]
+        """
+        with torch.no_grad():
+            tokens_past, z_past = self.encoder.forward_tokens(past_clip, pool_spatial=True)
+            tokens_future, z_future = self.encoder.forward_tokens(future_clip, pool_spatial=True)
+
+        tokens_pred, waypoints_pred, velocity_pred = self.forward_from_tokens(tokens_past)
+        return tokens_past, tokens_pred, tokens_future, waypoints_pred, velocity_pred
+
+    def trainable_parameters(self):
+        """Returns all trainable parameters (predictor + decoders)."""
+        params = list(self.predictor.parameters()) + \
+                 list(self.trajectory_decoder.parameters()) + \
+                 list(self.velocity_probe.parameters())
+        return [p for p in params if p.requires_grad]
+
+    def num_trainable_params(self) -> int:
+        return sum(p.numel() for p in self.trainable_parameters())
 
 
 # ---------------------------------------------------------------------------

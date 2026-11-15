@@ -50,7 +50,13 @@ warnings.filterwarnings("ignore", message="enable_nested_tensor")
 # Local imports
 # ---------------------------------------------------------------------------
 from src.dataset import NuScenesLatentDataset
-from src.model import LatentWorldModel
+from src.model import (
+    LatentWorldModel,
+    TokenPredictor,
+    TrajectoryDecoder,
+    VelocityProbe,
+    LatentWorldModelV2,
+)
 from src.regularizer import SigReg
 from src.common import set_seed, get_device, validate_cache
 from src.splits import get_mini_splits, get_trainval_splits
@@ -59,8 +65,17 @@ from src.metrics import (
     r2_score_latent,
     effective_rank,
     normalized_l2_error,
+    token_mse_error,
+    token_smooth_l1_error,
+    token_r2_score,
+    token_variance_loss,
+    compute_ade,
+    compute_fde,
+    constant_velocity_trajectory,
+    mean_trajectory_baseline,
 )
 from nuscenes.nuscenes import NuScenes
+from scripts.extract_tokens_255 import run_extraction
 
 
 # ---------------------------------------------------------------------------
@@ -80,24 +95,41 @@ class Config:
     # Pretrained cache
     cache_path    = os.path.join(_PROJECT_ROOT, "data", "latents_pretrained_cache.pt")
 
-    # Model
+    # Model & Architecture Strategy
+    model_type    = "token_v2"  # "token_v2" (Roadmap Steps 1 & 2) or "single_vector"
+    token_cache_path = os.path.join(_PROJECT_ROOT, "data", "tokens_144_cache_mini.pt")
+
     embed_dim     = 768
     hidden_dim    = 512
     num_layers    = 3
+    num_heads     = 4
     dropout       = 0.1
 
+    # Token Predictor & Decoder Architecture (Step 1 & 2)
+    predictor_hidden_dim = 384
+    predictor_depth      = 6
+    predictor_heads      = 12
+    num_waypoints        = 3
+
     # Training
-    epochs        = 25
-    batch_size    = 16
-    lr            = 2e-4
+    epochs        = 30
+    batch_size    = 64
+    lr            = 3e-4
     weight_decay  = 1e-4
     num_workers   = 0
 
-    # Loss: Pure Residual Dynamics (SigReg ablated off per P2-3 audit)
+    # Multi-Task Compound Loss Scaling
+    lambda_token  = 1.0    # Smooth L1 on 144 spatio-temporal tokens
+    lambda_var    = 0.1    # Spatial variance hinge regularizer
+    lambda_traj   = 1.0    # Smooth L1 on metric physical waypoints
+    lambda_vel    = 0.5    # MSE on velocity [v_x, omega_z]
+    target_std    = 0.05
+
+    # Legacy 1-vector flags
+    split_mode    = "three_way"
     lambda_pred   = 1.0
-    target_std    = 0.20
-    alpha_var     = 0.0    # Ablated off: frozen targets cannot collapse
-    beta_cov      = 0.0    # Ablated off: pure residual prediction
+    alpha_var     = 0.0
+    beta_cov      = 0.0
 
     # Logging
     save_dir      = os.path.join(_PROJECT_ROOT, "results", "checkpoints")
@@ -155,18 +187,29 @@ def get_or_create_latent_cache(model: LatentWorldModel, cfg: Config, device: tor
     # Collect scene names for dynamic, non-hardcoded splitting
     scene_names = [p["scene_name"] for p in raw_dataset.pairs_records]
 
+    dts = [p.get("dt", 0.5) for p in raw_dataset.pairs_records]
+    mean_dt = float(sum(dts) / max(len(dts), 1))
+
     cache_payload = {
         "z_past": z_past,
         "z_future": z_future,
         "model_id": "vjepa2_1_vitb_dist_vitG_384",
-        "target_hz": 2.0,
+        "target_hz": getattr(cfg, "target_hz", 2.0),
         "resolution": 384,
         "clip_len": cfg.clip_len,
         "scene_names": scene_names,
+        "step": cfg.step,
+        "dt": mean_dt,
+        "use_sweeps": cfg.use_sweeps,
+        "version": cfg.version,
+        "n_scenes": len(set(scene_names)),
     }
 
     os.makedirs(os.path.dirname(cfg.cache_path), exist_ok=True)
-    torch.save(cache_payload, cfg.cache_path)
+    # Atomic save to prevent half-written cache (Audit Rec B1)
+    tmp_path = cfg.cache_path + ".tmp"
+    torch.save(cache_payload, tmp_path)
+    os.replace(tmp_path, cfg.cache_path)
     print(f"[Cache] Saved pre-extracted latents ({z_past.shape}) to: {cfg.cache_path}\n")
     return cache_payload
 
@@ -183,12 +226,20 @@ def save_checkpoint(model: LatentWorldModel, path: str, epoch: int, metrics: dic
         "epoch":     epoch,
         "predictor": model.predictor.state_dict(),
         "metrics":   metrics,
+        "config": {
+            "embed_dim":  getattr(model.predictor, "embed_dim", 768),
+            "hidden_dim": getattr(model.predictor, "hidden_dim", 512),
+            "num_layers": getattr(model.predictor, "num_layers", 3),
+            "num_heads":  getattr(model.predictor, "num_heads", 4),
+        },
     }
     if optimizer is not None:
         payload["optimizer"] = optimizer.state_dict()
     if scheduler is not None:
         payload["scheduler"] = scheduler.state_dict()
-    torch.save(payload, path)
+    tmp_path = path + ".tmp"
+    torch.save(payload, tmp_path)
+    os.replace(tmp_path, path)
 
 
 def load_checkpoint(model: LatentWorldModel, path: str, optimizer=None, scheduler=None):
@@ -344,10 +395,381 @@ def evaluate_validation(
 
 
 # ---------------------------------------------------------------------------
+# Training Routine for LatentDrive V2 (Roadmap Steps 1 & 2)
+# ---------------------------------------------------------------------------
+
+def train_token_world_model_v2(cfg: Config, resume_from: str | None = None):
+    set_seed(cfg.seed)
+    device = cfg.get_device()
+
+    print(f"\n{'='*78}")
+    print("  LatentDrive — Spatial Token Predictor & Trajectory Decoder Training (Steps 1 & 2)")
+    print(f"{'='*78}")
+    print(f"  Device           : {device}")
+    print(f"  Random Seed      : {cfg.seed}")
+    print(f"  Epochs           : {cfg.epochs}")
+    print(f"  Batch size       : {cfg.batch_size}")
+    print(f"  Learning Rate    : {cfg.lr}")
+    print(f"  Predictor Arch   : ViT (6 layers, d_model=384, heads=12, 144 tokens, 3D sincos PE)")
+    print(f"  Trajectory Dec   : Cross-Attn Query Decoder (K=3 waypoints at 0.5s, 1.0s, 1.5s)")
+    print(f"  Velocity Probe   : MLP (speed v_x + steering yaw rate omega_z)")
+    print(f"  Compound Loss    : 1.0*SmoothL1(tokens) + {cfg.lambda_var}*VarLoss + {cfg.lambda_traj}*SmoothL1(traj) + {cfg.lambda_vel}*MSE(vel)")
+
+    # 1. Load or Generate 144-Token Cache
+    if not os.path.exists(cfg.token_cache_path):
+        print(f"\n[Cache] Pre-extracted token cache not found at: {cfg.token_cache_path}")
+        print("        Running high-performance token extraction...")
+        run_extraction(
+            dataroot=cfg.data_root,
+            version=cfg.version,
+            output_path=cfg.token_cache_path,
+            batch_size=16,
+            num_workers=cfg.num_workers,
+        )
+
+    cache = torch.load(cfg.token_cache_path, map_location="cpu")
+    tokens_past   = cache["tokens_past"]
+    tokens_future = cache["tokens_future"]
+    waypoints     = cache["waypoints"]
+    ego_speed     = cache["ego_speed"]
+    ego_yaw_rate  = cache["ego_yaw_rate"]
+    scene_names   = cache["scene_names"]
+    dt            = cache.get("dt", 0.5)
+    horizon_s     = cache.get("horizon_s", 1.5)
+
+    print(f"\n[Data] Cache Loaded:")
+    print(f"  Pairs count    : {len(tokens_past)} pairs across {len(set(scene_names))} scenes")
+    print(f"  Token Shape    : {tokens_past.shape} (144 tokens, 768-D)")
+    print(f"  Horizon Length : {horizon_s}s (dt = {dt}s, K=3 waypoints)")
+
+    # 2. Strict Log-Disjoint Partitioning
+    splits_cached = os.path.join(os.path.dirname(cfg.token_cache_path), "splits_trainval_255.json")
+    if "255" in os.path.basename(cfg.token_cache_path) and os.path.exists(splits_cached):
+        import json
+        with open(splits_cached) as f:
+            split_info = json.load(f)
+        print(f"  [Splits Resolver] Loaded pre-computed log-disjoint splits from: {splits_cached}")
+    else:
+        nusc = NuScenes(version=cfg.version, dataroot=cfg.data_root, verbose=False)
+        split_info = get_mini_splits(nusc) if "mini" in cfg.version else get_trainval_splits(nusc, dataroot=cfg.data_root)
+
+    train_scenes     = set(split_info["train"])
+    inner_val_scenes = set(split_info["inner_val"])
+    test_scenes      = set(split_info["test"])
+
+    print(f"\n[Partitions]")
+    print(f"  Train Scenes     : {len(train_scenes)} scenes ({len(split_info['train_logs'])} logs)")
+    print(f"  Inner-Val Scenes : {len(inner_val_scenes)} scenes ({len(split_info['val_logs'])} logs)")
+    print(f"  Test Scenes      : {len(test_scenes)} scenes ({len(split_info['test_logs'])} logs - STRICTLY UNTOUCHED)")
+
+    train_mask = torch.tensor([s in train_scenes for s in scene_names], dtype=torch.bool)
+    val_mask   = torch.tensor([s in inner_val_scenes for s in scene_names], dtype=torch.bool)
+    test_mask  = torch.tensor([s in test_scenes for s in scene_names], dtype=torch.bool)
+
+    assert train_mask.sum() > 0, "No training samples found!"
+    assert val_mask.sum() > 0, "No validation samples found!"
+
+    # Training Centroid strictly on training set
+    mu_tokens_train = tokens_future[train_mask].float().mean(dim=0, keepdim=True).to(device)
+    mu_wps_train    = waypoints[train_mask].mean(dim=0, keepdim=True)
+
+    # Build DataLoaders
+    train_ds = TensorDataset(
+        tokens_past[train_mask],
+        tokens_future[train_mask],
+        waypoints[train_mask],
+        ego_speed[train_mask],
+        ego_yaw_rate[train_mask],
+    )
+    val_ds = TensorDataset(
+        tokens_past[val_mask],
+        tokens_future[val_mask],
+        waypoints[val_mask],
+        ego_speed[val_mask],
+        ego_yaw_rate[val_mask],
+    )
+
+    train_loader = DataLoader(
+        train_ds,
+        batch_size=min(cfg.batch_size, len(train_ds)),
+        shuffle=True,
+        drop_last=(len(train_ds) > cfg.batch_size),
+    )
+    val_loader = DataLoader(
+        val_ds,
+        batch_size=min(cfg.batch_size, len(val_ds)),
+        shuffle=False,
+        drop_last=False,
+    )
+
+    print(f"  Train Batches    : {len(train_loader)} ({len(train_ds)} samples)")
+    print(f"  Inner-Val Batches: {len(val_loader)} ({len(val_ds)} samples)")
+
+    # 3. Model Architecture Instantiation
+    predictor = TokenPredictor(
+        in_dim=cfg.embed_dim,
+        hidden_dim=cfg.predictor_hidden_dim,
+        depth=cfg.predictor_depth,
+        num_heads=cfg.predictor_heads,
+    ).to(device)
+
+    trajectory_decoder = TrajectoryDecoder(
+        in_dim=cfg.embed_dim,
+        num_waypoints=cfg.num_waypoints,
+    ).to(device)
+
+    velocity_probe = VelocityProbe(
+        in_dim=cfg.embed_dim,
+    ).to(device)
+
+    trainable_params = list(predictor.parameters()) + \
+                       list(trajectory_decoder.parameters()) + \
+                       list(velocity_probe.parameters())
+
+    print(f"\n[Model Parameters]")
+    print(f"  TokenPredictor     : {sum(p.numel() for p in predictor.parameters()):,} params")
+    print(f"  TrajectoryDecoder  : {sum(p.numel() for p in trajectory_decoder.parameters()):,} params")
+    print(f"  VelocityProbe      : {sum(p.numel() for p in velocity_probe.parameters()):,} params")
+    print(f"  Total Trainable    : {sum(p.numel() for p in trainable_params):,} params")
+
+    optimizer = torch.optim.AdamW(trainable_params, lr=cfg.lr, weight_decay=cfg.weight_decay)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=cfg.epochs, eta_min=cfg.lr * 0.05)
+
+    # 4. Compute Validation Baselines for benchmark context
+    val_past_f   = tokens_past[val_mask].float()
+    val_fut_f    = tokens_future[val_mask].float()
+    val_wps      = waypoints[val_mask]
+    val_speeds   = ego_speed[val_mask]
+    val_yaw_rates = ego_yaw_rate[val_mask]
+
+    b_copy_r2  = token_r2_score(val_past_f, val_fut_f, mu=mu_tokens_train.cpu())
+    b_copy_mse = token_mse_error(val_past_f, val_fut_f)
+
+    cv_wps = constant_velocity_trajectory(val_speeds, val_yaw_rates, dt=dt, num_steps=3)
+    b_cv_ade = compute_ade(cv_wps, val_wps)
+    b_cv_fde = compute_fde(cv_wps, val_wps)
+
+    mean_wps = mean_trajectory_baseline(mu_wps_train, len(val_wps))
+    b_mean_ade = compute_ade(mean_wps, val_wps)
+    b_mean_fde = compute_fde(mean_wps, val_wps)
+
+    print(f"\n[Validation Baseline References (Unseen Logs)]")
+    print(f"  Token Copy-the-Past : R2 = {b_copy_r2:.4f}, MSE = {b_copy_mse:.6f}")
+    print(f"  Mean Trajectory     : ADE = {b_mean_ade:.2f} m, FDE = {b_mean_fde:.2f} m")
+    print(f"  Constant Velocity   : ADE = {b_cv_ade:.2f} m, FDE = {b_cv_fde:.2f} m")
+
+    # Logging setup
+    os.makedirs(cfg.save_dir, exist_ok=True)
+    os.makedirs(cfg.tb_dir, exist_ok=True)
+    writer = SummaryWriter(log_dir=cfg.tb_dir)
+
+    log_csv = os.path.join(_PROJECT_ROOT, "results", "training_log_token_v2.csv")
+    with open(log_csv, "w", newline="") as f:
+        writer_csv = csv.DictWriter(f, fieldnames=[
+            "epoch", "train_loss", "val_loss", "val_token_r2", "val_token_mse",
+            "val_ade", "val_fde", "val_vel_mse", "lr", "time_s"
+        ])
+        writer_csv.writeheader()
+
+    best_val_ade = float("inf")
+    best_val_r2 = -float("inf")
+
+    print(f"\n[Training Loop — {cfg.epochs} Epochs]\n")
+    print(f"{'Epoch':>5} | {'TrLoss':>7} | {'ValLoss':>7} | {'Token R²':>9} | {'Copy R²':>8} | "
+          f"{'ADE (m)':>7} | {'CV ADE':>7} | {'FDE (m)':>7} | {'CV FDE':>7} | {'LR':>8}")
+    print("-" * 96)
+
+    t_start = time.time()
+
+    for epoch in range(1, cfg.epochs + 1):
+        t0 = time.time()
+        predictor.train()
+        trajectory_decoder.train()
+        velocity_probe.train()
+
+        total_loss_sum = 0.0
+        n_samples = 0
+
+        for b_past, b_fut, b_wps, b_spd, b_yaw in train_loader:
+            b_past = b_past.to(device).float()
+            b_fut  = b_fut.to(device).float()
+            b_wps  = b_wps.to(device)
+            b_spd  = b_spd.to(device)
+            b_yaw  = b_yaw.to(device)
+            B = b_past.shape[0]
+
+            pred_tokens = predictor(b_past)
+            pred_wps    = trajectory_decoder(pred_tokens)
+            z_pred_pool = pred_tokens.mean(dim=1)
+            pred_vel    = velocity_probe(z_pred_pool)
+            gt_vel      = torch.stack([b_spd, b_yaw], dim=-1)
+
+            loss_token = F.smooth_l1_loss(pred_tokens, b_fut, beta=1.0)
+            loss_var   = token_variance_loss(pred_tokens, target_std=cfg.target_std)
+            loss_traj  = F.smooth_l1_loss(pred_wps, b_wps, beta=0.1)
+            loss_vel   = F.mse_loss(pred_vel, gt_vel)
+
+            loss_total = cfg.lambda_token * loss_token + \
+                         cfg.lambda_var   * loss_var + \
+                         cfg.lambda_traj  * loss_traj + \
+                         cfg.lambda_vel   * loss_vel
+
+            optimizer.zero_grad()
+            loss_total.backward()
+            nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0)
+            optimizer.step()
+
+            total_loss_sum += loss_total.item() * B
+            n_samples += B
+
+        scheduler.step()
+        train_loss = total_loss_sum / max(n_samples, 1)
+
+        # Validation Evaluation
+        predictor.eval()
+        trajectory_decoder.eval()
+        velocity_probe.eval()
+
+        val_loss_sum = 0.0
+        val_pred_tokens_list = []
+        val_fut_tokens_list  = []
+        val_pred_wps_list    = []
+        val_gt_wps_list      = []
+        val_pred_vel_list    = []
+        val_gt_vel_list      = []
+
+        with torch.no_grad():
+            for b_past, b_fut, b_wps, b_spd, b_yaw in val_loader:
+                b_past = b_past.to(device).float()
+                b_fut  = b_fut.to(device).float()
+                b_wps  = b_wps.to(device)
+                b_spd  = b_spd.to(device)
+                b_yaw  = b_yaw.to(device)
+                B = b_past.shape[0]
+
+                pred_tokens = predictor(b_past)
+                pred_wps    = trajectory_decoder(pred_tokens)
+                z_pred_pool = pred_tokens.mean(dim=1)
+                pred_vel    = velocity_probe(z_pred_pool)
+                gt_vel      = torch.stack([b_spd, b_yaw], dim=-1)
+
+                loss_token = F.smooth_l1_loss(pred_tokens, b_fut, beta=1.0)
+                loss_var   = token_variance_loss(pred_tokens, target_std=cfg.target_std)
+                loss_traj  = F.smooth_l1_loss(pred_wps, b_wps, beta=0.1)
+                loss_vel   = F.mse_loss(pred_vel, gt_vel)
+
+                loss_total = cfg.lambda_token * loss_token + \
+                             cfg.lambda_var   * loss_var + \
+                             cfg.lambda_traj  * loss_traj + \
+                             cfg.lambda_vel   * loss_vel
+
+                val_loss_sum += loss_total.item() * B
+                val_pred_tokens_list.append(pred_tokens.cpu())
+                val_fut_tokens_list.append(b_fut.cpu())
+                val_pred_wps_list.append(pred_wps.cpu())
+                val_gt_wps_list.append(b_wps.cpu())
+                val_pred_vel_list.append(pred_vel.cpu())
+                val_gt_vel_list.append(gt_vel.cpu())
+
+        val_pred_tokens = torch.cat(val_pred_tokens_list, dim=0)
+        val_fut_tokens  = torch.cat(val_fut_tokens_list, dim=0)
+        val_pred_wps    = torch.cat(val_pred_wps_list, dim=0)
+        val_gt_wps      = torch.cat(val_gt_wps_list, dim=0)
+        val_pred_vel    = torch.cat(val_pred_vel_list, dim=0)
+        val_gt_vel      = torch.cat(val_gt_vel_list, dim=0)
+
+        val_loss = val_loss_sum / max(len(val_ds), 1)
+        val_token_r2  = token_r2_score(val_pred_tokens, val_fut_tokens, mu=mu_tokens_train.cpu())
+        val_token_mse = token_mse_error(val_pred_tokens, val_fut_tokens)
+        val_ade       = compute_ade(val_pred_wps, val_gt_wps)
+        val_fde       = compute_fde(val_pred_wps, val_gt_wps)
+        val_vel_mse   = F.mse_loss(val_pred_vel, val_gt_vel).item()
+
+        elapsed = time.time() - t0
+        current_lr = scheduler.get_last_lr()[0]
+
+        print(
+            f"{epoch:>5} | {train_loss:>7.4f} | {val_loss:>7.4f} | {val_token_r2:>9.4f} | {b_copy_r2:>8.4f} | "
+            f"{val_ade:>7.2f} | {b_cv_ade:>7.2f} | {val_fde:>7.2f} | {b_cv_fde:>7.2f} | {current_lr:.1e}",
+            flush=True,
+        )
+
+        # Log CSV
+        with open(log_csv, "a", newline="") as f:
+            writer_csv = csv.DictWriter(f, fieldnames=[
+                "epoch", "train_loss", "val_loss", "val_token_r2", "val_token_mse",
+                "val_ade", "val_fde", "val_vel_mse", "lr", "time_s"
+            ])
+            writer_csv.writerow({
+                "epoch": epoch,
+                "train_loss": train_loss,
+                "val_loss": val_loss,
+                "val_token_r2": val_token_r2,
+                "val_token_mse": val_token_mse,
+                "val_ade": val_ade,
+                "val_fde": val_fde,
+                "val_vel_mse": val_vel_mse,
+                "lr": current_lr,
+                "time_s": elapsed,
+            })
+
+        # TensorBoard
+        writer.add_scalar("loss/train", train_loss, epoch)
+        writer.add_scalar("loss/val", val_loss, epoch)
+        writer.add_scalar("token/val_r2", val_token_r2, epoch)
+        writer.add_scalar("token/val_mse", val_token_mse, epoch)
+        writer.add_scalar("trajectory/val_ade", val_ade, epoch)
+        writer.add_scalar("trajectory/val_fde", val_fde, epoch)
+        writer.add_scalar("velocity/val_mse", val_vel_mse, epoch)
+
+        # Save Best Checkpoint (based on validation ADE / R2)
+        is_best = (val_ade < best_val_ade) or (val_token_r2 > best_val_r2)
+        if is_best:
+            if val_ade < best_val_ade: best_val_ade = val_ade
+            if val_token_r2 > best_val_r2: best_val_r2 = val_token_r2
+
+            best_ckpt_path = os.path.join(cfg.save_dir, "best_model.pt")
+            torch.save({
+                "epoch": epoch,
+                "model_type": "token_v2",
+                "predictor": predictor.state_dict(),
+                "trajectory_decoder": trajectory_decoder.state_dict(),
+                "velocity_probe": velocity_probe.state_dict(),
+                "metrics": {
+                    "val_loss": val_loss,
+                    "val_token_r2": val_token_r2,
+                    "val_token_mse": val_token_mse,
+                    "val_ade": val_ade,
+                    "val_fde": val_fde,
+                    "val_vel_mse": val_vel_mse,
+                },
+                "config": {
+                    "embed_dim": cfg.embed_dim,
+                    "predictor_hidden_dim": cfg.predictor_hidden_dim,
+                    "predictor_depth": cfg.predictor_depth,
+                    "predictor_heads": cfg.predictor_heads,
+                    "num_waypoints": cfg.num_waypoints,
+                },
+            }, best_ckpt_path)
+
+    total_time = time.time() - t_start
+    print(f"\n{'='*78}")
+    print(f"  Training Complete in {total_time:.1f}s!")
+    print(f"  Best Unseen Validation ADE  : {best_val_ade:.2f} m (vs CV {b_cv_ade:.2f} m)")
+    print(f"  Best Unseen Validation R²   : {best_val_r2:.4f} (vs Copy {b_copy_r2:.4f})")
+    print(f"  Saved Best Checkpoint       : {cfg.save_dir}/best_model.pt")
+    print(f"{'='*78}\n")
+
+    writer.close()
+
+
+# ---------------------------------------------------------------------------
 # Main Training Loop
 # ---------------------------------------------------------------------------
 
 def train(cfg: Config, resume_from: str | None = None):
+    if getattr(cfg, "model_type", "token_v2") == "token_v2":
+        return train_token_world_model_v2(cfg, resume_from=resume_from)
     # Enforce global determinism (Point 29)
     set_seed(cfg.seed)
     device = cfg.get_device()
@@ -369,6 +791,7 @@ def train(cfg: Config, resume_from: str | None = None):
         embed_dim=cfg.embed_dim,
         hidden_dim=cfg.hidden_dim,
         num_layers=cfg.num_layers,
+        num_heads=cfg.num_heads,
     ).to(device)
 
     # 2. Data & Split (P0-1 Fix: Strict Log-Disjoint Partitions)
@@ -496,6 +919,15 @@ def train(cfg: Config, resume_from: str | None = None):
             "time_s":           round(elapsed, 4),
         })
 
+        # Always save latest state for resume resilience (Audit Rec H3)
+        save_checkpoint(model, os.path.join(cfg.save_dir, "last_model.pt"), epoch, {
+            "train_cos":        m_tr["raw_cos"],
+            "val_cos":          m_val["raw_cos"],
+            "val_centered_rho": m_val["centered_rho"],
+            "val_r2":           m_val["r2_score"],
+            "val_rank":         m_val["effective_rank"],
+        }, optimizer=optimizer, scheduler=scheduler)
+
         # Save checkpoint strictly on best UNSEEN VALIDATION R² score
         if m_val["r2_score"] > best_val_r2:
             best_val_r2 = m_val["r2_score"]
@@ -507,13 +939,6 @@ def train(cfg: Config, resume_from: str | None = None):
                 "val_rank":         m_val["effective_rank"],
             }, optimizer=optimizer, scheduler=scheduler)
 
-    save_checkpoint(model, os.path.join(cfg.save_dir, "last_model.pt"), cfg.epochs, {
-        "train_cos":        m_tr["raw_cos"],
-        "val_cos":          m_val["raw_cos"],
-        "val_centered_rho": m_val["centered_rho"],
-        "val_r2":           m_val["r2_score"],
-        "val_rank":         m_val["effective_rank"],
-    }, optimizer=optimizer, scheduler=scheduler)
     total_time = time.time() - t_start
 
     print(f"\n{'='*75}")
@@ -536,10 +961,14 @@ if __name__ == "__main__":
     parser.add_argument("--seed", type=int, default=7, help="Global deterministic random seed (default: 7)")
     parser.add_argument("--split_mode", type=str, default="standard", choices=["standard", "three_way"], help="Partition strategy: standard (0-7 train, 8-9 val) or three_way (0-6 train, 7 val, 8-9 test)")
     parser.add_argument("--use_sweeps", action=argparse.BooleanOptionalAction, default=True, help="Use dense sweeps")
+    parser.add_argument("--model_type", type=str, default="token_v2", choices=["token_v2", "single_vector"], help="Model architecture type: token_v2 (Roadmap Steps 1 & 2) or single_vector (legacy)")
+    parser.add_argument("--token_cache_path", type=str, default=None, help="Path to 144-token cache file (.pt)")
     parser.add_argument("--resume", type=str, default=None, help="Path to checkpoint to resume training from")
     args = parser.parse_args()
 
     cfg = Config()
+    if args.model_type is not None: cfg.model_type = args.model_type
+    if args.token_cache_path is not None: cfg.token_cache_path = args.token_cache_path
     if args.data_root  is not None: cfg.data_root  = args.data_root
     if args.version    is not None: cfg.version    = args.version
     if args.cache_path is not None: cfg.cache_path = args.cache_path
