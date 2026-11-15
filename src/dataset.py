@@ -118,8 +118,19 @@ class NuScenesLatentDataset(Dataset):
         if scene_indices is not None:
             return [all_scenes[i] for i in scene_indices]
 
+        # Filter scenes to those whose image files exist on disk (supports partial blob downloads like 255 scenes)
+        available_scenes = []
+        for s in all_scenes:
+            first_sample = self.nusc.get("sample", s["first_sample_token"])
+            sd_token = first_sample["data"].get("CAM_FRONT")
+            if not sd_token:
+                continue
+            first_sd = self.nusc.get("sample_data", sd_token)
+            if os.path.exists(os.path.join(self.dataroot, first_sd["filename"])):
+                available_scenes.append(s)
+
         if split is None:
-            return all_scenes
+            return available_scenes
 
         is_mini = "mini" in self.nusc.version
         if is_mini:
@@ -127,7 +138,7 @@ class NuScenesLatentDataset(Dataset):
         else:
             allowed = set(splits.train if split == "train" else splits.val)
 
-        selected = [s for s in all_scenes if s["name"] in allowed]
+        selected = [s for s in available_scenes if s["name"] in allowed]
         return selected
 
     # -----------------------------------------------------------------------

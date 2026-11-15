@@ -77,19 +77,40 @@ def get_mini_splits(nusc: NuScenes) -> dict[str, list[str]]:
     }
 
 
-def get_trainval_splits(nusc: NuScenes) -> dict[str, list[str]]:
+def get_trainval_splits(nusc: NuScenes, dataroot: str | None = None) -> dict[str, list[str]]:
     """
     Computes strict log-disjoint partitions for full nuScenes (v1.0-trainval):
-      - test: all scenes in official splits.val
-      - train & inner_val: official splits.train carved by logfile
+      - test: all scenes in official splits.val that exist on disk
+      - train & inner_val: official splits.train scenes that exist on disk, carved by logfile
+
+    Supports both full dataset (850 scenes) and partial blob downloads (e.g. 255 scenes
+    from blobs 01, 02, 03) by dynamically filtering to scenes available on disk.
     """
-    test_scenes = [s["name"] for s in nusc.scene if s["name"] in set(nusc_splits.val)]
-    candidate_train = [s["name"] for s in nusc.scene if s["name"] in set(nusc_splits.train)]
+    import os
+
+    def scene_exists_on_disk(s_rec: dict) -> bool:
+        if dataroot is None:
+            return True
+        try:
+            first_sample = nusc.get("sample", s_rec["first_sample_token"])
+            sd_token = first_sample["data"].get("CAM_FRONT")
+            if not sd_token:
+                return False
+            first_sd = nusc.get("sample_data", sd_token)
+            return os.path.exists(os.path.join(dataroot, first_sd["filename"]))
+        except Exception:
+            return False
+
+    all_scenes_on_disk = [s for s in nusc.scene if scene_exists_on_disk(s)]
+    print(f"  [Splits Resolver] Detected {len(all_scenes_on_disk)} / {len(nusc.scene)} scenes available on disk.")
+
+    test_scenes = [s["name"] for s in all_scenes_on_disk if s["name"] in set(nusc_splits.val)]
+    candidate_train = [s["name"] for s in all_scenes_on_disk if s["name"] in set(nusc_splits.train)]
 
     # Group candidate training scenes by logfile
     log_to_scenes = {}
     for s_name in candidate_train:
-        s_rec = next(s for s in nusc.scene if s["name"] == s_name)
+        s_rec = next(s for s in all_scenes_on_disk if s["name"] == s_name)
         log_name = nusc.get("log", s_rec["log_token"])["logfile"]
         log_to_scenes.setdefault(log_name, []).append(s_name)
 
@@ -102,12 +123,25 @@ def get_trainval_splits(nusc: NuScenes) -> dict[str, list[str]]:
     train_scenes = [s for log in tr_logs for s in log_to_scenes[log]]
     inner_val_scenes = [s for log in val_logs for s in log_to_scenes[log]]
 
-    assert set(train_scenes).isdisjoint(set(inner_val_scenes))
-    assert set(train_scenes).isdisjoint(set(test_scenes))
-    assert set(inner_val_scenes).isdisjoint(set(test_scenes))
+    # Ensure log-level disjointness
+    scene_to_log = {}
+    for s in all_scenes_on_disk:
+        log = nusc.get("log", s["log_token"])
+        scene_to_log[s["name"]] = log["logfile"]
+
+    train_log_names = {scene_to_log[s] for s in train_scenes}
+    val_log_names = {scene_to_log[s] for s in inner_val_scenes}
+    test_log_names = {scene_to_log[s] for s in test_scenes}
+
+    assert train_log_names.isdisjoint(val_log_names), f"Train and Val share logs: {train_log_names & val_log_names}"
+    assert train_log_names.isdisjoint(test_log_names), f"Train and Test share logs: {train_log_names & test_log_names}"
+    assert val_log_names.isdisjoint(test_log_names), f"Val and Test share logs: {val_log_names & test_log_names}"
 
     return {
         "train": train_scenes,
         "inner_val": inner_val_scenes,
         "test": test_scenes,
+        "train_logs": sorted(list(train_log_names)),
+        "val_logs": sorted(list(val_log_names)),
+        "test_logs": sorted(list(test_log_names)),
     }

@@ -383,7 +383,7 @@ def train(cfg: Config, resume_from: str | None = None):
     print(f"  [Cache Provenance] Model: {cache_data.get('model_id')} | Resolution: {cache_data.get('resolution')} | dt: {dt:.4f}s")
 
     nusc = NuScenes(version=cfg.version, dataroot=cfg.data_root, verbose=False)
-    split_info = get_mini_splits(nusc) if "mini" in cfg.version else get_trainval_splits(nusc)
+    split_info = get_mini_splits(nusc) if "mini" in cfg.version else get_trainval_splits(nusc, dataroot=cfg.data_root)
 
     train_scenes     = set(split_info["train"])
     inner_val_scenes = set(split_info["inner_val"])
@@ -527,6 +527,9 @@ def train(cfg: Config, resume_from: str | None = None):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Train LatentDrive Transformer Predictor")
+    parser.add_argument("--data_root", type=str, default=None, help="Path to nuScenes dataset root directory")
+    parser.add_argument("--version", type=str, default=None, help="nuScenes dataset version (e.g. v1.0-mini, v1.0-trainval)")
+    parser.add_argument("--cache_path", type=str, default=None, help="Path to pre-extracted latent cache file (.pt)")
     parser.add_argument("--epochs", type=int, default=None, help="Number of training epochs")
     parser.add_argument("--batch_size", type=int, default=None, help="Mini-batch size")
     parser.add_argument("--lr", type=float, default=None, help="Peak learning rate")
@@ -537,6 +540,9 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     cfg = Config()
+    if args.data_root  is not None: cfg.data_root  = args.data_root
+    if args.version    is not None: cfg.version    = args.version
+    if args.cache_path is not None: cfg.cache_path = args.cache_path
     if args.epochs     is not None: cfg.epochs     = args.epochs
     if args.batch_size is not None: cfg.batch_size = args.batch_size
     if args.lr         is not None: cfg.lr         = args.lr

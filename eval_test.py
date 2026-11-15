@@ -54,11 +54,18 @@ def compute_file_sha256(path: str) -> str:
     return h.hexdigest()
 
 
-def evaluate_test_set():
+def evaluate_test_set(
+    data_root: str | None = None,
+    version: str | None = None,
+    cache_path: str | None = None,
+    ckpt_path: str | None = None,
+):
     set_seed(7)
     device = get_device()
-    ckpt_path = os.path.join(_PROJECT_ROOT, "results", "checkpoints", "best_model.pt")
-    cache_path = os.path.join(_PROJECT_ROOT, "data", "latents_pretrained_cache.pt")
+    ckpt_path = ckpt_path or os.path.join(_PROJECT_ROOT, "results", "checkpoints", "best_model.pt")
+    cache_path = cache_path or os.path.join(_PROJECT_ROOT, "data", "latents_pretrained_cache.pt")
+    data_root = data_root or os.path.join(_PROJECT_ROOT, "data", "nuscenes_mini")
+    version = version or ("v1.0-mini" if "mini" in data_root else "v1.0-trainval")
 
     if not os.path.exists(ckpt_path):
         raise FileNotFoundError(f"Checkpoint missing at {ckpt_path}. Train the model first.")
@@ -89,8 +96,8 @@ def evaluate_test_set():
     print(f"  Cache Provenance: Model={cache.get('model_id')} | dt={dt:.4f}s | Step={lookahead_s:.2f}s lookahead")
 
     # 2. Resolve log-disjoint splits
-    nusc = NuScenes(version="v1.0-mini", dataroot=os.path.join(_PROJECT_ROOT, "data", "nuscenes_mini"), verbose=False)
-    split_info = get_mini_splits(nusc)
+    nusc = NuScenes(version=version, dataroot=data_root, verbose=False)
+    split_info = get_mini_splits(nusc) if "mini" in version else get_trainval_splits(nusc, dataroot=data_root)
 
     train_scenes = set(split_info["train"])
     test_scenes  = set(split_info["test"])
@@ -207,4 +214,17 @@ def evaluate_test_set():
 
 
 if __name__ == "__main__":
-    evaluate_test_set()
+    import argparse
+    parser = argparse.ArgumentParser(description="Evaluate LatentDrive One-Shot Test Set")
+    parser.add_argument("--data_root", type=str, default=None, help="Dataset root directory")
+    parser.add_argument("--version", type=str, default=None, help="nuScenes version (e.g. v1.0-mini, v1.0-trainval)")
+    parser.add_argument("--cache_path", type=str, default=None, help="Path to latent cache (.pt)")
+    parser.add_argument("--ckpt_path", type=str, default=None, help="Path to model checkpoint (.pt)")
+    args = parser.parse_args()
+
+    evaluate_test_set(
+        data_root=args.data_root,
+        version=args.version,
+        cache_path=args.cache_path,
+        ckpt_path=args.ckpt_path,
+    )
