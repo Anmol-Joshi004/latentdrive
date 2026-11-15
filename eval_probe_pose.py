@@ -126,11 +126,19 @@ def run_pose_probe_evaluation():
 
     # 3. Load trained predictor
     ckpt_path = os.path.join(_PROJECT_ROOT, "results", "checkpoints", "best_model.pt")
-    predictor = LatentPredictor(embed_dim=768, hidden_dim=512, num_layers=3, num_heads=8).to(device)
     if os.path.exists(ckpt_path):
         ckpt = torch.load(ckpt_path, map_location="cpu")
+        m_cfg = ckpt.get("config", {})
+        predictor = LatentPredictor(
+            embed_dim=m_cfg.get("embed_dim", 768),
+            hidden_dim=m_cfg.get("hidden_dim", 512),
+            num_layers=m_cfg.get("num_layers", 3),
+            num_heads=m_cfg.get("num_heads", 4),
+        ).to(device)
         predictor.load_state_dict(ckpt["predictor"], strict=True)
         print(f"  Loaded predictor checkpoint: epoch {ckpt.get('epoch', '?')}")
+    else:
+        predictor = LatentPredictor(embed_dim=768, hidden_dim=512, num_layers=3, num_heads=4).to(device)
     predictor.eval()
 
     with torch.no_grad():

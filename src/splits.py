@@ -104,30 +104,40 @@ def get_trainval_splits(nusc: NuScenes, dataroot: str | None = None) -> dict[str
     all_scenes_on_disk = [s for s in nusc.scene if scene_exists_on_disk(s)]
     print(f"  [Splits Resolver] Detected {len(all_scenes_on_disk)} / {len(nusc.scene)} scenes available on disk.")
 
-    test_scenes = [s["name"] for s in all_scenes_on_disk if s["name"] in set(nusc_splits.val)]
-    candidate_train = [s["name"] for s in all_scenes_on_disk if s["name"] in set(nusc_splits.train)]
-
-    # Group candidate training scenes by logfile
-    log_to_scenes = {}
-    for s_name in candidate_train:
-        s_rec = next(s for s in all_scenes_on_disk if s["name"] == s_name)
-        log_name = nusc.get("log", s_rec["log_token"])["logfile"]
-        log_to_scenes.setdefault(log_name, []).append(s_name)
-
-    logs = sorted(list(log_to_scenes.keys()))
-    # 85% train logs, 15% inner-validation logs
-    n_val_logs = max(1, int(len(logs) * 0.15))
-    val_logs = set(logs[:n_val_logs])
-    tr_logs = set(logs[n_val_logs:])
-
-    train_scenes = [s for log in tr_logs for s in log_to_scenes[log]]
-    inner_val_scenes = [s for log in val_logs for s in log_to_scenes[log]]
-
-    # Ensure log-level disjointness
+    # Ensure candidate train scenes never share a log with test scenes
     scene_to_log = {}
     for s in all_scenes_on_disk:
         log = nusc.get("log", s["log_token"])
         scene_to_log[s["name"]] = log["logfile"]
+
+    test_scenes = [s["name"] for s in all_scenes_on_disk if s["name"] in set(nusc_splits.val)]
+    test_log_names = {scene_to_log[s] for s in test_scenes}
+
+    candidate_train = [
+        s["name"] for s in all_scenes_on_disk 
+        if s["name"] in set(nusc_splits.train) and scene_to_log[s["name"]] not in test_log_names
+    ]
+
+    # Group candidate training scenes by logfile
+    log_to_scenes = {}
+    for s_name in candidate_train:
+        log_name = scene_to_log[s_name]
+        log_to_scenes.setdefault(log_name, []).append(s_name)
+
+    logs = sorted(list(log_to_scenes.keys()))
+    # Shuffled with fixed seed for unbiased, representative validation split (Audit Rec B5)
+    import random
+    rng = random.Random(42)
+    shuffled_logs = list(logs)
+    rng.shuffle(shuffled_logs)
+
+    # 85% train logs, 15% inner-validation logs
+    n_val_logs = max(1, int(len(shuffled_logs) * 0.15))
+    val_logs = set(shuffled_logs[:n_val_logs])
+    tr_logs = set(shuffled_logs[n_val_logs:])
+
+    train_scenes = sorted([s for log in tr_logs for s in log_to_scenes[log]])
+    inner_val_scenes = sorted([s for log in val_logs for s in log_to_scenes[log]])
 
     train_log_names = {scene_to_log[s] for s in train_scenes}
     val_log_names = {scene_to_log[s] for s in inner_val_scenes}

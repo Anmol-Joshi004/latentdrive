@@ -254,7 +254,13 @@ def main():
     print("\n[2/3] Loading predictor checkpoint & computing latent trajectories...")
     device = get_device()
     ckpt = torch.load(ckpt_path, map_location="cpu")
-    predictor = LatentPredictor(embed_dim=768, hidden_dim=512, num_layers=3, num_heads=8).to(device)
+    m_cfg = ckpt.get("config", {})
+    predictor = LatentPredictor(
+        embed_dim=m_cfg.get("embed_dim", 768),
+        hidden_dim=m_cfg.get("hidden_dim", 512),
+        num_layers=m_cfg.get("num_layers", 3),
+        num_heads=m_cfg.get("num_heads", 4),
+    ).to(device)
     predictor.load_state_dict(ckpt["predictor"], strict=True)
     predictor.eval()
 

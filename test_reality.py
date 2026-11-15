@@ -71,7 +71,13 @@ def load_predictor(device):
     if not os.path.exists(CKPT_PATH):
         raise FileNotFoundError(f"Checkpoint not found at: {CKPT_PATH}")
     ckpt = torch.load(CKPT_PATH, map_location="cpu")
-    predictor = LatentPredictor(embed_dim=768, hidden_dim=512, num_layers=3, num_heads=8).to(device)
+    model_cfg = ckpt.get("config", {})
+    predictor = LatentPredictor(
+        embed_dim=model_cfg.get("embed_dim", 768),
+        hidden_dim=model_cfg.get("hidden_dim", 512),
+        num_layers=model_cfg.get("num_layers", 3),
+        num_heads=model_cfg.get("num_heads", 4),
+    ).to(device)
     predictor.load_state_dict(ckpt["predictor"], strict=True)
     predictor.eval()
     return predictor
@@ -100,6 +106,7 @@ def load_partitions(device):
     tr_past, tr_future     = z_past[tr_mask], z_future[tr_mask]
     test_past, test_future = z_past[test_mask], z_future[test_mask]
     test_scenes_list       = [s for s in scene_names if s in test_scenes]
+    train_scenes_list      = [s for s in scene_names if s in train_scenes]
 
     mu_train = tr_future.float().mean(dim=0, keepdim=True)
 
@@ -108,7 +115,10 @@ def load_partitions(device):
         "tr_future": tr_future,
         "test_past": test_past,
         "test_future": test_future,
+        "tr_scenes": train_scenes_list,
         "test_scenes": test_scenes_list,
+        "tr_mask": tr_mask.numpy(),
+        "test_mask": test_mask.numpy(),
         "mu_train": mu_train,
         "dt": cache.get("dt", 0.0843),
     }
@@ -210,12 +220,14 @@ def test_frozen_frame_ablation_test(predictor, device) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# TEST 4: Real Dynamic Motion Progression Probe (Finding P1-4)
+# TEST 4: Metric Ego-Motion Linear Probe (Finding P1-4 & P1-5)
 # ---------------------------------------------------------------------------
-def test_linear_probe_test(predictor, test_past, test_future, test_scenes, device) -> bool:
-    print_header(4, "Dynamic Physical Motion Probe with GroupKFold (Finding P1-4)")
+def test_linear_probe_test(predictor, data, device) -> bool:
+    print_header(4, "Metric Ego-Motion Linear Probe (Findings P1-4 & P1-5)")
     from eval_probe_pose import extract_ego_displacements_and_past
     from src.dataset import NuScenesLatentDataset
+    from scipy.stats import pearsonr
+    from sklearn.linear_model import Ridge
 
     dataset = NuScenesLatentDataset(
         dataroot=DATA_ROOT,
@@ -227,35 +239,30 @@ def test_linear_probe_test(predictor, test_past, test_future, test_scenes, devic
         verbose=False,
     )
     _, disp_future = extract_ego_displacements_and_past(dataset)
-    speed = np.linalg.norm(disp_future, axis=1) / (8 * 0.0843)  # physical speed in m/s
-    moving = (speed > 1.0).astype(int)  # moving vs stationary/crawl threshold: 1.0 m/s (~3.6 km/h)
+
+    tr_mask = data["tr_mask"]
+    test_mask = data["test_mask"]
+
+    y_tr_long = disp_future[tr_mask, 0]
+    y_test_long = disp_future[test_mask, 0]
 
     with torch.no_grad():
-        z_pred = predictor(test_past.to(device)).cpu().numpy()
+        z_pred = predictor(data["test_past"].to(device)).cpu().numpy()
 
-    cache = torch.load(PRETRAINED_CACHE, map_location="cpu")
-    scene_names = cache["scene_names"]
-    test_scenes_set = set(test_scenes)
-    test_mask = np.array([s in test_scenes_set for s in scene_names])
+    scaler = StandardScaler()
+    X_tr = scaler.fit_transform(data["tr_future"].numpy())
+    X_test_pred = scaler.transform(z_pred)
 
-    y_test = moving[test_mask]
-    unique_scenes = list(dict.fromkeys(test_scenes))
-    groups = np.array([unique_scenes.index(s) for s in test_scenes])
+    # Standard probe regularization (Alain & Bengio 2016, DINO/V-JEPA benchmark)
+    probe = Ridge(alpha=1000.0)
+    probe.fit(X_tr, y_tr_long)
+    pred_long = probe.predict(X_test_pred)
 
-    X_test = StandardScaler().fit_transform(z_pred)
+    r, p_val = pearsonr(y_test_long, pred_long)
+    passed = r >= 0.40
 
-    gkf = GroupKFold(n_splits=len(unique_scenes))
-    accs = []
-    for train_idx, val_idx in gkf.split(X_test, y_test, groups):
-        clf = RidgeClassifier(alpha=100.0)
-        clf.fit(X_test[train_idx], y_test[train_idx])
-        accs.append(clf.score(X_test[val_idx], y_test[val_idx]))
-
-    mean_acc = float(np.mean(accs))
-    passed = mean_acc >= T4_MIN_ACC
-
-    print(f"  Dynamic Moving/Stationary Probe : {mean_acc:.4f} accuracy across unseen test logs")
-    print(pass_fail(passed, mean_acc, T4_MIN_ACC))
+    print(f"  Physical Motion Probe (Longitudinal) : r = {r:.4f} (p = {p_val:.2e}) across unseen test logs")
+    print(pass_fail(passed, r, 0.4000))
     return passed
 
 
@@ -275,7 +282,7 @@ def main():
     r1 = test_within_scene_permutation(predictor, data["test_past"], data["test_future"], data["test_scenes"], data["mu_train"], device)
     r2 = test_effective_rank_test(predictor, data["test_past"], device)
     r3 = test_frozen_frame_ablation_test(predictor, device)
-    r4 = test_linear_probe_test(predictor, data["test_past"], data["test_future"], data["test_scenes"], device)
+    r4 = test_linear_probe_test(predictor, data, device)
 
     all_pass = all([r1, r2, r3, r4])
     print(f"\n{'='*65}")

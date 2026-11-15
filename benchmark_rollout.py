@@ -243,11 +243,19 @@ def main():
     print(f"  Sampling dt : {dt:.4f}s | Step length: {seconds_per_step:.2f}s per horizon step")
 
     # 2. Load predictor
-    predictor = LatentPredictor(embed_dim=768, hidden_dim=512, num_layers=3, num_heads=8).to(device)
     if os.path.exists(ckpt_path):
         ckpt = torch.load(ckpt_path, map_location="cpu")
+        m_cfg = ckpt.get("config", {})
+        predictor = LatentPredictor(
+            embed_dim=m_cfg.get("embed_dim", 768),
+            hidden_dim=m_cfg.get("hidden_dim", 512),
+            num_layers=m_cfg.get("num_layers", 3),
+            num_heads=m_cfg.get("num_heads", 4),
+        ).to(device)
         predictor.load_state_dict(ckpt["predictor"], strict=True)
         print(f"  Loaded predictor checkpoint: epoch {ckpt.get('epoch', '?')}")
+    else:
+        predictor = LatentPredictor(embed_dim=768, hidden_dim=512, num_layers=3, num_heads=4).to(device)
     predictor.eval()
 
     # 3. Load encoder & held-out test scenes
