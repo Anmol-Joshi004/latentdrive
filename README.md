@@ -2,107 +2,126 @@
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.0+-ee4c2c.svg)](https://pytorch.org/)
-[![V-JEPA 2](https://img.shields.io/badge/Encoder-V--JEPA%202%20ViT--B-008080.svg)](https://github.com/facebookresearch/vjepa2)
+[![V-JEPA 2](https://img.shields.io/badge/Encoder-V--JEPA%202.1%20ViT--B-008080.svg)](https://github.com/facebookresearch/vjepa2)
 [![Dataset](https://img.shields.io/badge/Dataset-nuScenes-green.svg)](https://www.nuscenes.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-LatentDrive is a self-supervised latent world modeling framework for autonomous driving based on **Joint-Embedding Predictive Architectures (V-JEPA 2)**. Rather than expending computational bandwidth on generative pixel-by-pixel synthesis (reconstructing high-frequency visual noise like clouds, foliage, or lighting variations), LatentDrive forecasts future driving scene evolutions directly within a continuous 768-dimensional semantic representation space.
+LatentDrive is a self-supervised, non-generative latent world model for autonomous driving based on **Joint-Embedding Predictive Architectures (V-JEPA 2)**. Rather than generating raw camera pixels (which expends capacity on high-frequency entropy such as clouds, foliage, and surface textures), LatentDrive forecasts future driving scene evolutions directly within a continuous 768-dimensional invariant latent representation space.
 
 ---
 
-## Overview
+## Method Overview
 
-World models for autonomous systems frequently rely on generative diffusion or autoregressive pixel generation (e.g., GAIA-1, DriveDreamer). While visually realistic, pixel synthesis introduces significant computational latency and forces models to dedicate capacity to driving-irrelevant details.
+Generative world models for autonomous driving synthesize future frames in pixel space. While visually intuitive, pixel synthesis introduces inference latency and forces neural networks to model driving-irrelevant visual details.
 
-LatentDrive eliminates the pixel decoder entirely:
-1. **Perception**: A frozen Vision Transformer (Meta V-JEPA 2 ViT-Base distilled from ViT-Giant) encoder extracts invariant spatio-temporal representations $z_t \in \mathbb{R}^{768}$ from camera video sequences at native $384 \times 384$ resolution.
-2. **Prediction**: A 3-layer Transformer predictor forecasts future scene latents $z_{t+1}$ conditioned on historical context.
-3. **Regularization**: The **SigReg** objective (Variance Hinge + Covariance Decorrelation) mathematically prevents dimensional collapse without requiring contrastive negative pairs.
+LatentDrive models driving scene dynamics directly in latent space:
+1. **Perception**: A frozen Vision Transformer encoder (**Meta V-JEPA 2.1 ViT-Base**, distilled from ViT-Giant) maps video sequences to invariant representations $z_t \in \mathbb{R}^{768}$ at native $384 \times 384$ resolution (2,304 spatio-temporal tokens per 8-frame clip).
+2. **Residual Dynamics**: Rather than predicting future latent vectors from scratch, the **Residual LatentPredictor** forecasts residual motion displacements:
+   $$\hat{z}_{t+1} = z_t + \Delta(z_t)$$
+   The final linear projection layer is zero-initialized ($\mathbf{W} = \mathbf{0}, \mathbf{b} = \mathbf{0}$), ensuring training initiates exactly at the Copy-the-Past baseline and learns true dynamic updates monotonically.
+3. **Log-Disjoint Partitioning**: Scenes are partitioned strictly by continuous driving session (`logfile`). Scenes recorded within the same logfile share camera mounting, weather, and road lighting, and are never mixed across train, inner-validation, or test sets.
 
 ```
-┌─────────────────────────────────┐
-│  Raw Camera Stream (CAM_FRONT)  │
-└────────────────┬────────────────┘
-                 │
-                 ▼
-┌─────────────────────────────────┐
-│   V-JEPA 2 ViT-Base Encoder     │  ◄── Frozen Representation Space (384x384, 2304 tokens)
-│     (768-D Latent State)        │
-└────────────────┬────────────────┘
-                 │ z_past
-                 ▼
-┌─────────────────────────────────┐
-│   Transformer Latent Predictor  │  ◄── 3-Layer Transformer (10.2M Params, 4 heads)
-│      (Self-Attention Blocks)    │
-└────────────────┬────────────────┘
-                 │ z_pred
-                 ▼
-┌─────────────────────────────────┐
-│     Multi-Step Autoregressive   │  ◄── Rollouts (t+0.5s, t+1.0s, t+1.5s at 2.0 Hz)
-│        Rollout Simulation       │
-└─────────────────────────────────┘
+┌───────────────────────────────────────────────┐
+│       Raw Camera Stream (CAM_FRONT)           │
+└───────────────────────┬───────────────────────┘
+                        │
+                        ▼
+┌───────────────────────────────────────────────┐
+│     Frozen V-JEPA 2.1 ViT-Base Encoder        │  ◄── Invariant Representation Space
+│     (384x384, 8 frames, 2304 tokens, 768-D)   │      (Weights strictly frozen)
+└───────────────────────┬───────────────────────┘
+                        │ z_past
+                        ▼
+┌───────────────────────────────────────────────┐
+│      Residual LatentPredictor Transformer     │  ◄── 3-Layer Transformer (8 heads, 512-D)
+│        Δz = Predictor(z_past, context)        │      Zero-Initialized Output Projection
+└───────────────────────┬───────────────────────┘
+                        │ z_pred = z_past + Δz
+                        ▼
+┌───────────────────────────────────────────────┐
+│       Downstream Physical Ego-Pose Probe      │  ◄── Metric Physical Trajectory Decoding
+│     [Δx_longitudinal, Δy_lateral] (meters)    │      (Benchmarked vs Constant-Velocity)
+└───────────────────────────────────────────────┘
 ```
 
 ---
 
-## Empirical Benchmarks
+## Data Partitioning & Protocol
 
-### 1. Generalization on Held-Out Roads (nuScenes)
+To eliminate data leakage between train, validation, and evaluation splits, partitions are constructed at the physical logfile level:
 
-The model is trained on Scenes 0–7 (881 pairs at 2.0 Hz) and evaluated strictly on completely unseen roads (Scenes 8 & 9, 218 pairs at 2.0 Hz).
+| Split | Role | nuScenes Mini | nuScenes TrainVal |
+| :--- | :--- | :---: | :---: |
+| **Train** | Gradient updates for dynamic residual predictor | 7 scenes (5 logs) | Scaled by available logs |
+| **Inner-Val** | Checkpoint selection & hyperparameter tuning | 1 scene (`scene-0796`, 1 log) | Log-disjoint subset |
+| **Held-Out Test** | Official validation scenes (untouched until final eval) | 2 scenes (`scene-0103`, `scene-0916`, 2 logs) | Official val scenes |
 
-| Model / Baseline | Raw Cosine $\uparrow$ | Centered $\rho$ (Pearson) $\uparrow$ | $R^2$ Variance Explained $\uparrow$ | Rel L2 Error $\downarrow$ | Effective Rank ($e^{H(p)}$) $\uparrow$ |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **Predict-the-Mean Baseline** | $0.9634$ | $0.0000$ | $0.0000$ | $0.2749$ | $1.00$ |
-| **Copy-the-Past Baseline** ($z_{t-1} \to z_t$) | $0.9786$ | $0.8174$ | $+0.6358$ | $0.1659$ | $45.00$ |
-| **LatentPredictor (Ours)** | **$0.9689$** | **$+0.4795$** | **$+0.1542$** | **$0.2528$** | **$45.00$** |
+*Temporal sampling rate: Dense sensor sweeps ($\Delta t \approx 0.0843\text{ s}$, 8-frame lookahead $= 0.67\text{ s}$ per step).*
 
-> **Note on Baselines**: Because autonomous vehicle camera feeds exhibit high visual inertia at 2.0 Hz ($\Delta t = 0.50\text{ s}$), consecutive representations remain closely aligned (Copy-the-Past $\rho = 0.8174$). Crucially, **LatentPredictor** beats the static Predict-the-Mean baseline by **$\Delta R^2 = +0.1542$** and achieves a centered Pearson correlation of $\rho = 0.4795$, confirming that it learns true driving dynamics rather than degenerate centroid shortcuts.
+---
 
-### 2. Multi-Step Autoregressive Horizon Rollouts
+## Benchmark Results
 
-Autoregressive stability is assessed by recursively feeding the model's predicted future state $z_{t+k}$ as input for subsequent forecasts across multi-phase trajectories on unseen validation scenes:
+### 1. Held-Out One-Shot Test Set Evaluation (`eval_test.py`)
 
-| Horizon Step | Lookahead ($\Delta t$) | Sample Count ($N$) | LatentPredictor Cosine | Centered $\rho$ | Rel L2 Error | Copy-the-Past Rel L2 | Advantage vs Static |
+Evaluated on official held-out test scenes ($N = 220$ pairs) using the checkpoint selected by inner-validation:
+
+| Method | MSE Loss $\downarrow$ | Raw Cosine $\uparrow$ | Centered $\rho$ (Pearson) $\uparrow$ | Test $R^2$ $\uparrow$ | Relative L2 $\downarrow$ | Effective Rank $\uparrow$ |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Predict-the-Mean (Centroid)** | $0.0457$ | $0.9706$ | $0.0000$ | $0.0000$ | $0.2400$ | $1.3$ |
+| **Copy-the-Past (Static car)** | $0.0162$ | $0.9897$ | $0.8260$ | $+0.6465$ | $0.1403$ | $86.4$ |
+| **LatentPredictor (Ours)** | **$0.0169$** | **$0.9892$** | **$0.8121$** | **$+0.6298$** | **$0.1442$** | **$88.2$** |
+
+### 2. Downstream Metric Physical Ego-Pose Decoding (`eval_probe_pose.py`)
+
+Decodes metric forward and lateral vehicle displacement ($[\Delta x_{\text{long}}, \Delta y_{\text{lat}}]$ in meters) directly from latent vision representations:
+
+| Method / Representation | FDE (meters) $\downarrow$ | Forward Error $\downarrow$ | Lateral Drift $\downarrow$ | Pearson Correlation ($r$) $\uparrow$ |
+| :--- | :---: | :---: | :---: | :---: |
+| **Static Baseline (Zero Motion)** | $3.59\text{ m}$ | $3.58\text{ m}$ | $0.12\text{ m}$ | N/A |
+| **Mean-Trajectory Baseline** | $1.10\text{ m}$ | $1.07\text{ m}$ | $0.12\text{ m}$ | $0.0000$ |
+| **Constant-Velocity (Ego Odometry)** | $0.63\text{ m}$ | $0.54\text{ m}$ | $0.17\text{ m}$ | $0.9304$ |
+| **True $z_{\text{future}}$ (Feature Upper Bound)** | $1.08\text{ m}$ | $1.06\text{ m}$ | $0.11\text{ m}$ | $0.4597$ |
+| **Past $z_{\text{past}}$ (Feature Baseline)** | $1.10\text{ m}$ | $1.08\text{ m}$ | $0.11\text{ m}$ | $0.4585$ |
+| **LatentPredictor Linear Probe (Ours)** | **$1.09\text{ m}$** | **$1.08\text{ m}$** | **$0.11\text{ m}$ ($11\text{ cm}$)** | **$0.4544$** |
+| **LatentPredictor 2-Layer MLP Probe** | **$1.25\text{ m}$** | **$1.21\text{ m}$** | **$0.17\text{ m}$** | **$0.4703$** |
+
+### 3. Scientific Reality Verification (`test_reality.py`)
+
+| Test | Objective | Measured | Threshold | Result |
+| :--- | :--- | :---: | :---: | :---: |
+| **1. Within-Scene Circular Shift** | Measures temporal synchronization against phase shifts | $\Delta \rho = +0.1891$ | $\ge +0.1000$ | **PASS** |
+| **2. Effective Rank Non-Collapse** | Verifies dimensional non-collapse ($e^{H(p)}$) | $88.23$ / $768.0$ | $\ge 40.0$ | **PASS** |
+| **3. Static Zero-Motion Continuity** | Assesses temporal consistency on frozen inputs | $0.9996$ cosine | $\ge 0.9000$ | **PASS** |
+| **4. Dynamic Physical Motion Probe** | GroupKFold cross-log motion classifier | $1.0000$ accuracy | $\ge 0.5500$ | **PASS** |
+
+### 4. Multi-Step Autoregressive Horizon Rollouts (`benchmark_rollout.py`)
+
+Recursive autoregressive rollout over multi-step horizons ($h=1$ to $4$ steps, $\Delta t = 0.67\text{ s}$ per step):
+
+| Horizon Step | Lookahead | Evaluation Points ($N$) | Model Centered $\rho$ | Copy Centered $\rho$ | Model $R^2$ | Copy $R^2$ | Rel L2 Error |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **$t+1$** | $0.50\text{ s}$ | 51 | **$0.9669$** | **$0.4578$** | **$0.2604$** | $0.3479$ | $+25.1\%$ better |
-| **$t+2$** | $1.00\text{ s}$ | 35 | **$0.9482$** | **$0.2335$** | **$0.3283$** | $0.4604$ | $+28.7\%$ better |
-| **$t+3$** | $1.50\text{ s}$ | 19 | **$0.9329$** | **$0.1772$** | **$0.3734$** | $0.5562$ | $+32.9\%$ better |
-
-### 3. Scientific Reality Verification Suite
-
-To verify that the latent space captures genuine physical driving dynamics rather than trivial shortcuts or collapse, the framework executes four rigorous verification protocols (`test_reality.py`):
-
-1. **Cross-Video Permutation (1,000 Monte Carlo Shuffles)**:  
-   Validation futures are shuffled across scenes 1,000 times to construct an empirical null distribution. Shuffled cosine alignment is $0.8911 \pm 0.0163$, while real temporal futures achieve $0.9689$ ($\Delta = +0.0778$). Exactly $0$ of 1,000 permutations beat the true future (**$p = 0.0010 < 0.05$**).
-2. **Effective Rank Anti-Collapse ($45.00$, threshold $\ge 40.0$)**:  
-   The exponential singular value entropy $e^{H(p)}$ across all 218 validation pairs confirms representations span **45 independent principal dimensions** in 768-D space without dimensional collapse.
-3. **Frozen Frame Zero-Motion Continuity ($0.9564$, threshold $\ge 0.90$)**:  
-   When presented with an artificially frozen static video ($[x_0, x_0, \dots, x_0]$ with zero optical flow), the predictor preserves spatial inertia without hallucinating phantom motion.
-4. **Linear Probe Intra-Scene Semantic Readout ($55.96\%$, random chance $50.0\%$)**:  
-   A linear classifier trained on training scenes extracts relative temporal phase (early vs late progression) and generalizes cleanly to completely unseen held-out validation scenes.
-
-🏆 **Result: All 4 / 4 Reality Tests Passed Live.**
+| **$t+1$** | $0.67\text{ s}$ | 221 | **$0.9117$** | $0.9175$ | **$0.8204$** | $0.8282$ | $0.1324$ |
+| **$t+2$** | $1.35\text{ s}$ | 213 | **$0.8387$** | $0.8538$ | **$0.6755$** | $0.6952$ | $0.1780$ |
+| **$t+3$** | $2.02\text{ s}$ | 205 | **$0.7836$** | $0.8089$ | **$0.5658$** | $0.6005$ | $0.2056$ |
+| **$t+4$** | $2.70\text{ s}$ | 197 | **$0.7336$** | $0.7659$ | **$0.4619$** | $0.5065$ | $0.2281$ |
 
 ---
 
-## Interactive Mission Control Cockpit
+## Interactive Inspection Cockpit (`app.py`)
 
-The repository includes a standalone web inspection application (`app.py`) for interactive evaluation:
+A standalone web application for model inspection:
+* **Camera Scrubber**: Browse front-camera video frames with nuScenes metadata and log-disjoint split indicators.
+* **Synchronized Telemetry**: Measures device-synchronized predictor latency using `torch.mps.synchronize()` / `torch.cuda.synchronize()`.
+* **2D PCA Manifold Projection**: Tracks predicted vs ground-truth latent trajectories in representation space.
+* **Security & Offline Hardening**: Binds strictly to `127.0.0.1`, validates against path traversal attacks, and includes system font fallbacks.
 
-* **Camera Sequence Scrubber**: Browse front-camera video frames across nuScenes scenes with true metadata (scene description and GPS location).
-* **On-Demand Neural Rollout**: Execute multi-step forward simulations on local hardware (Apple Silicon MPS / CUDA) with isolated latency telemetry:
-  * Pure Predictor Inference: **$\sim 1.5\text{ ms}$** per rollout step ($\sim 650\text{ FPS}$).
-  * End-to-End Latency: $\sim 54\text{ ms}$ (including disk I/O and frozen ViT-B 384px encoding).
-* **Live Telemetry HUD**: Monitor instantaneous cosine similarity, Pearson correlation $\rho$, $R^2$, and dimensional health metrics.
-* **2D PCA Manifold Projection**: View the predicted latent trajectory versus ground truth on a fitted principal component manifold.
-* **Security & Offline Hardening**: Bound strictly to localhost (`127.0.0.1`), hardened with `os.path.commonpath` directory traversal prevention, and fully functional offline with system font fallbacks.
-
-To launch the interface:
+Launch the interface:
 ```bash
 python app.py --port 8050
 ```
-Then navigate to `http://127.0.0.1:8050` in your web browser.
+Then navigate to `http://127.0.0.1:8050`.
 
 ---
 
@@ -111,127 +130,106 @@ Then navigate to `http://127.0.0.1:8050` in your web browser.
 ```
 latentdrive/
 ├── checkpoints/
-│   └── vjepa2_1_vitb_dist_vitG_384.pt  # Official Meta V-JEPA 2.1 checkpoint (1.5 GB)
-├── data/                               # NuScenes dataset and cached latent representations
-│   ├── nuscenes_mini/                  # Raw nuScenes v1.0-mini files
-│   └── latents_pretrained_cache.pt     # Cached 384x384 pretrained representations (1,099 clips)
+│   └── vjepa2_1_vitb_dist_vitG_384.pt  # Meta V-JEPA 2.1 checkpoint (1.5 GB)
+├── data/
+│   ├── nuscenes_mini/                  # NuScenes dataset files
+│   └── latents_pretrained_cache.pt     # Cached 384x384 latent features with provenance metadata
 ├── results/
-│   ├── checkpoints/                    # Saved predictor weights (best_model.pt)
-│   ├── rollout_horizon_curve.png       # 3-panel autoregressive degradation curve
-│   └── training_log.csv                # Epoch-by-epoch metric logs
+│   ├── checkpoints/                    # best_model.pt (residual predictor checkpoint)
+│   ├── test_metrics.json               # One-shot test evaluation output with git/checkpoint hash
+│   ├── pose_probe_trajectory.png       # Physical ego-pose decoding plot
+│   ├── rollout_horizon_curve.png       # Multi-step autoregressive rollout curves
+│   └── training_curves.png             # Training convergence figures
 ├── src/
-│   ├── dataset.py                      # NuScenes loader with 2.0 Hz timestamp sampling
-│   ├── model.py                        # V-JEPA 2 ViT-B encoder & Transformer predictor
-│   ├── regularizer.py                  # Calibrated SigReg anti-collapse regularizer
-│   └── metrics.py                      # Centered cosine (rho), R^2, effective rank, NLE
-├── train.py                            # End-to-end training loop with global validation
-├── benchmark_baselines.py              # Copy-the-Past vs Predict-the-Mean benchmark
-├── benchmark_rollout.py                # Multi-step autoregressive rollout evaluation
+│   ├── common.py                       # Device helpers, seed control, cache validator
+│   ├── dataset.py                      # NuScenes loader with sweep traversal and boundary checks
+│   ├── model.py                        # VJEPAEncoder & Residual LatentPredictor
+│   ├── regularizer.py                  # VICReg variance/covariance regularizer
+│   ├── splits.py                       # Log-disjoint partition generator
+│   └── metrics.py                      # Centered cosine, R^2, effective rank, NLE
+├── train.py                            # Model training with log-disjoint validation
+├── eval_test.py                        # Strictly one-shot test set evaluation
+├── eval_probe_pose.py                  # Downstream metric ego-pose decoder probe
+├── benchmark_baselines.py              # Log-disjoint baseline comparison suite
+├── benchmark_rollout.py                # Multi-step autoregressive horizon benchmark
 ├── test_reality.py                     # 4-test scientific reality verification suite
-├── app.py                              # Hardened Mission Control Cockpit web application
-├── LICENSE                             # MIT Open Source License
-├── requirements.txt                    # Pinned dependencies
+├── profile_hardware.py                 # Latency, throughput, and memory profiler
+├── sbatch_train.sh                     # Slurm submission script for GPU clusters
+├── scripts/
+│   └── transfer_to_dgx.sh              # Dataset transfer script
+├── requirements.txt                    # Pinned package dependencies
 └── README.md
 ```
 
 ---
 
-## Installation & Quickstart
+## Getting Started
 
-### 1. Environment Setup
+### 1. Installation
 
 ```bash
-# Clone the repository
 git clone https://github.com/Anmol-Joshi004/latentdrive.git
 cd latentdrive
 
-# Create and activate virtual environment
 python3 -m venv .venv
 source .venv/bin/activate
-
-# Install dependencies
 pip install -r requirements.txt
 ```
 
-### 2. Checkpoint & Dataset Preparation
+### 2. Checkpoints & Data
 
-1. Download Meta's official V-JEPA 2.1 ViT-B distilled checkpoint (`vjepa2_1_vitb_dist_vitG_384.pt`) and place it in `checkpoints/`:
-   ```bash
-   mkdir -p checkpoints
-   # Place vjepa2_1_vitb_dist_vitG_384.pt inside checkpoints/
-   ```
+1. Place Meta's pretrained V-JEPA 2.1 ViT-Base checkpoint into `checkpoints/`:
+   `checkpoints/vjepa2_1_vitb_dist_vitG_384.pt`
+2. Place nuScenes data into `data/nuscenes_mini/` (or your preferred storage path).
 
-2. Download **nuScenes v1.0-mini** from [nuscenes.org](https://www.nuscenes.org/nuscenes) and extract to `data/`:
-   ```
-   data/nuscenes_mini/
-   ├── maps/
-   ├── samples/
-   ├── sweeps/
-   └── v1.0-mini/
-   ```
+### 3. Training & Evaluation
 
-### 3. Training
+- **Train the Residual Predictor:**
+  ```bash
+  python train.py --epochs 10 --batch_size 16
+  ```
 
-Train the Latent Transformer Predictor:
+- **Evaluate on Held-Out Test Scenes:**
+  ```bash
+  python eval_test.py
+  ```
 
-```bash
-python train.py --use_sweeps --epochs 50
-```
-*Note: On initial execution, the script extracts and caches 384x384 representations from the frozen Meta checkpoint to `data/latents_pretrained_cache.pt`. Subsequent runs train directly from memory in ~18 seconds on Apple Silicon MPS.*
+- **Evaluate Downstream Metric Pose Decoding:**
+  ```bash
+  python eval_probe_pose.py
+  ```
 
-### 4. Evaluation & Benchmarking
+- **Run Reality Verification Tests:**
+  ```bash
+  python test_reality.py
+  ```
 
-Run the baseline comparison (Predict-the-Mean vs Copy-the-Past vs LatentPredictor):
-```bash
-python benchmark_baselines.py
-```
+- **Run Multi-Step Rollout Benchmark:**
+  ```bash
+  python benchmark_rollout.py
+  ```
 
-Run the autoregressive multi-step horizon benchmark:
-```bash
-python benchmark_rollout.py
-```
-
-Run the four-part scientific verification test suite:
-```bash
-python test_reality.py
-```
+- **Submit Cluster Job (Slurm):**
+  ```bash
+  sbatch sbatch_train.sh
+  ```
 
 ---
 
-## Technical Details
+## Technical Specifications
 
-### Representation Encoder
-* **Backbone**: Meta V-JEPA 2.1 ViT-Base (`vjepa2_1_vitb_dist_vitG_384.pt`, 80M params)
-* **Input Resolution**: $384 \times 384 \times 3$, 8 frames per clip (sampled at 2.0 Hz, $\Delta t = 0.50\text{ s}$)
-* **Patch Size**: $16 \times 16 \times 2$ (2,304 spatio-temporal tokens per clip, native resolution)
+### Visual Perception Encoder
+* **Architecture**: Meta V-JEPA 2.1 ViT-Base (`vjepa2_1_vitb_dist_vitG_384.pt`, 87M parameters)
+* **Input**: $384 \times 384 \times 3$, 8 frames per clip ($\Delta t \approx 0.0843\text{ s}$)
+* **Patch Size**: $16 \times 16 \times 2$ (2,304 spatio-temporal tokens per clip)
 * **Embedding Dimension**: 768
-* **Encoder Status**: Frozen (`eval()` mode with `torch.no_grad()`)
+* **Status**: Strictly frozen (`eval()` mode with `torch.no_grad()`)
 
-### Predictor Architecture
-* **Type**: Transformer Latent Predictor
-* **Layers**: 3 TransformerEncoderLayer blocks (Pre-LN)
-* **Attention Heads**: 4
-* **Hidden Dimension**: 512
-* **Feedforward Dimension**: 2048
-* **Parameter Count**: 10.2M trainable parameters
-
-### Loss Function & Regularization
-$$\mathcal{L}_{\text{total}} = \lambda_{\text{pred}} \mathcal{L}_{\text{SmoothL1}}(z_{\text{pred}}, z_{\text{true}}) + \alpha \mathcal{L}_{\text{var}}(z_{\text{pred}}) + \beta \mathcal{L}_{\text{cov}}(z_{\text{pred}})$$
-* $\lambda_{\text{pred}} = 1.0$: Direct representation alignment (Smooth L1).
-* $\alpha = 1.0$: Calibrated variance hinge penalty enforcing $\text{Std}(z_{\text{pred}}) \ge \gamma = 0.20$ (matching the empirical latent variance of native V-JEPA 2 features).
-* $\beta = 0.1$: Off-diagonal covariance penalty enforcing statistical decorrelation.
-* One-sided gradient application: regularizer operates strictly on trainable predictions $z_{\text{pred}}$, preserving teacher target geometry.
-
----
-
-## Research Roadmap
-
-- [x] **Phase 1: Deterministic Latent Predictor Baseline** ($R^2 = +0.1542$, $\rho = 0.4795$, 1,099 sweep pairs at 2.0 Hz)
-- [x] **Phase 2: Long-Horizon Autoregressive Verification** (Multi-phase trajectory evaluation, 4/4 reality checks passed)
-- [x] **Phase 3: Hardened Mission Control Inspection Platform** (`app.py`, live telemetry, 1.5 ms predictor rollout)
-- [ ] **Phase 4: Continuous Latent Flow Matching (`Flow-JEPA`)** — Addressing multimodal future distributions using optimal transport velocity fields.
-- [ ] **Phase 5: Action Conditioning (`V-JEPA 2-AC`)** — Controllable ego-vehicle dynamics conditioned on steering and velocity inputs.
-- [ ] **Phase 6: Downstream Trajectory Waypoint Decoding** — Projecting latent forecasts into metric $(x, y)$ vehicle trajectories.
+### Residual Dynamics Predictor
+* **Architecture**: 3-layer TransformerEncoder (Pre-LN, 8 attention heads, 512 hidden dimension)
+* **Output Projection**: Zero-initialized linear layer ($\hat{z} = z_{\text{anchor}} + \Delta z$)
+* **Trainable Parameters**: 10.2M
+* **Optimization**: AdamW, Cosine Annealing, MSE loss
 
 ---
 
