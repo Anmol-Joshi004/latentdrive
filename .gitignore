@@ -31,3 +31,7 @@ results/
 
 # Tensorboard logs
 runs/
+
+# Reference papers (large PDF binaries)
+papers/
+*.pdf
