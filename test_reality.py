@@ -1,34 +1,33 @@
 """
-test_reality.py — 4 Scientific Reality Verification Tests for LatentDrive
-==========================================================================
-Rigorously verifies that LatentWorldModel learns genuine temporal driving dynamics
-and rules out trivial shortcuts, memorization, and collapse.
+test_reality.py — Reality checks for the LatentPredictor
+========================================================
+Asks whether the predictor learned temporal dynamics beyond copy-the-past.
+Every check also scores copy-the-past (z_pred = z_past) on the same pairs.
 
-Evaluated strictly on held-out UNSEEN scenes via src/splits.py.
+Evidence tests (must beat copy-the-past by a margin):
+  1. Within-scene circular shift — predictions must align with their own
+     future much better than with time-shifted futures (permutation p-value),
+     and better than copy-the-past does.
+  4. Moving vs. stationary probe — a linear classifier fit on TRAINING-scene
+     predictions must classify held-out pairs better than the same probe on
+     z_past and better than always guessing the majority class.
 
-Tests:
-  1. Within-Scene Circular Shift (Finding P1-1: destroys temporal order while preserving scene distribution)
-  2. Effective Representation Rank (Finding P1-2: anti-collapse compared to copy-the-past baseline)
-  3. Static Zero-Motion Continuity (Finding P1-3: deterministic frame, centered cosine vs baselines)
-  4. Real Dynamic Motion Progression Probe (Finding P1-4: GroupKFold by scene/log)
+Sanity checks (an untrained, zero-initialised predictor also passes these, so
+they are not evidence of learning):
+  2. Effective rank — predictions have not collapsed.
+  3. No drift — a frozen frame repeated 8× stays (almost) where it is.
 
-Run:
-    cd /Users/anmoljoshi/Desktop/btp/latentdrive
-    MPLCONFIGDIR=/tmp/mpl .venv/bin/python test_reality.py
+Evaluates inner-val by default; `--split test` must be explicit.
 """
 
+import argparse
+import math
 import os
 import sys
 import warnings
+
 import numpy as np
 import torch
-import torch.nn.functional as F
-from PIL import Image
-from torchvision import transforms
-from sklearn.linear_model import RidgeClassifier
-from sklearn.preprocessing import StandardScaler
-from sklearn.model_selection import GroupKFold
-from nuscenes.nuscenes import NuScenes
 
 _PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _PROJECT_ROOT)
@@ -36,254 +35,189 @@ sys.path.insert(0, _PROJECT_ROOT)
 warnings.filterwarnings("ignore", category=FutureWarning, module="timm")
 warnings.filterwarnings("ignore", message="enable_nested_tensor")
 
-from src.splits import get_mini_splits
-from src.common import set_seed, get_device, validate_cache
-from src.model import LatentPredictor, VJEPAEncoder
-from src.metrics import (
-    centered_cosine_similarity,
-    cosine_similarity,
-    effective_rank,
-    r2_score_latent,
-)
+from src.common import get_device, set_seed
+from src.evaluation import add_eval_args, load_eval_context, predict, split_summary, warn_if_test
+from src.metrics import centered_cosine_similarity, cosine_similarity, effective_rank
+from src.model import to_vector
 
-DATA_ROOT        = os.path.join(_PROJECT_ROOT, "data", "nuscenes_mini")
-PRETRAINED_CACHE = os.path.join(_PROJECT_ROOT, "data", "latents_pretrained_cache.pt")
-CKPT_PATH        = os.path.join(_PROJECT_ROOT, "results", "checkpoints", "best_model.pt")
-
-T1_MAX_PVAL = 0.05
+T1_MIN_DELTA = 0.10        # synchronized ρ minus mean shifted ρ
+T1_MAX_PVAL = 0.05         # permutation p-value over shifts
+T1_MIN_MARGIN = 0.01       # synchronized ρ over copy-the-past's synchronized ρ
 T2_MIN_RANK = 40.0
-T3_MIN_COS  = 0.90
-T4_MIN_ACC  = 0.55
+T3_MIN_COS = 0.90
+T4_MIN_ACC = 0.55
+T4_MIN_MARGIN = 0.02       # accuracy over max(z_past probe, majority class)
+MOVING_SPEED_MPS = 1.0
 
 
 def print_header(test_num: int, name: str):
-    print(f"\n{'─'*65}")
-    print(f"  Test {test_num}: {name}")
-    print(f"{'─'*65}")
+    print(f"\n{'─'*72}\n  Test {test_num}: {name}\n{'─'*72}")
 
 
-def pass_fail(passed: bool, measured: float, threshold: float, unit: str = "") -> str:
-    icon = "✅ PASS" if passed else "❌ FAIL"
-    return f"  {icon}  |  measured = {measured:.4f}{unit}  (threshold = {threshold:.4f}{unit})"
-
-
-def load_predictor(device):
-    if not os.path.exists(CKPT_PATH):
-        raise FileNotFoundError(f"Checkpoint not found at: {CKPT_PATH}")
-    ckpt = torch.load(CKPT_PATH, map_location="cpu")
-    predictor = LatentPredictor(embed_dim=768, hidden_dim=512, num_layers=3, num_heads=8).to(device)
-    predictor.load_state_dict(ckpt["predictor"], strict=True)
-    predictor.eval()
-    return predictor
-
-
-def load_partitions(device):
-    if not os.path.exists(PRETRAINED_CACHE):
-        raise FileNotFoundError(f"Latent cache not found at: {PRETRAINED_CACHE}")
-
-    cache = torch.load(PRETRAINED_CACHE, map_location="cpu")
-    validate_cache(cache)
-
-    scene_names = cache["scene_names"]
-    z_past = cache["z_past"]
-    z_future = cache["z_future"]
-
-    nusc = NuScenes(version="v1.0-mini", dataroot=DATA_ROOT, verbose=False)
-    split_info = get_mini_splits(nusc)
-
-    train_scenes = set(split_info["train"])
-    test_scenes  = set(split_info["test"])
-
-    tr_mask   = torch.tensor([s in train_scenes for s in scene_names], dtype=torch.bool)
-    test_mask = torch.tensor([s in test_scenes for s in scene_names], dtype=torch.bool)
-
-    tr_past, tr_future     = z_past[tr_mask], z_future[tr_mask]
-    test_past, test_future = z_past[test_mask], z_future[test_mask]
-    test_scenes_list       = [s for s in scene_names if s in test_scenes]
-
-    mu_train = tr_future.float().mean(dim=0, keepdim=True)
-
-    return {
-        "tr_past": tr_past,
-        "tr_future": tr_future,
-        "test_past": test_past,
-        "test_future": test_future,
-        "test_scenes": test_scenes_list,
-        "mu_train": mu_train,
-        "dt": cache.get("dt", 0.0843),
-    }
+def verdict(passed: bool | None) -> str:
+    return "SKIPPED" if passed is None else ("PASS" if passed else "FAIL")
 
 
 # ---------------------------------------------------------------------------
-# TEST 1: Within-Scene Circular Shift (Finding P1-1)
+# TEST 1: Within-scene circular shift
 # ---------------------------------------------------------------------------
-def test_within_scene_permutation(predictor, test_past, test_future, test_scenes, mu_train, device) -> bool:
-    print_header(1, "Within-Scene Circular Shift (Finding P1-1)")
-    print(f"  Evaluating temporal synchronization on {len(test_past)} held-out pairs...")
+def test_within_scene_shift(ctx, split, z_pred, device) -> bool:
+    print_header(1, "Within-scene circular shift (evidence)")
+    mu = ctx.mu_train
+    target = to_vector(split.z_future)
+    preds = {"LatentPredictor": to_vector(z_pred), "Copy-the-past": to_vector(split.z_past)}
 
-    with torch.no_grad():
-        z_pred = predictor(test_past.to(device)).cpu()
+    rows_by_scene = {}
+    for i, s in enumerate(split.scenes):
+        rows_by_scene.setdefault(s, []).append(i)
+    # Shifts smaller than one full pair window compare against nearly identical futures
+    min_shift = math.ceil(2 * ctx.cache["clip_len"] / ctx.cache["step"])
+    max_shift = min(len(r) for r in rows_by_scene.values())
+    shifts = list(range(min_shift, max_shift))
+    if not shifts:
+        print(f"  Scenes are too short for shifts ≥ {min_shift} pairs; cannot run this test.")
+        return False
 
-    # Ground truth synchronized centered correlation
-    rho_true = centered_cosine_similarity(z_pred, test_future, mu=mu_train)
+    results = {}
+    for name, pred in preds.items():
+        rho_sync = centered_cosine_similarity(pred, target, mu=mu)
+        shifted = []
+        for k in shifts:
+            perm = torch.empty(len(target), dtype=torch.long)
+            for rows in rows_by_scene.values():
+                n = len(rows)
+                for j, r in enumerate(rows):
+                    perm[r] = rows[(j + k) % n]
+            shifted.append(centered_cosine_similarity(pred, target[perm], mu=mu))
+        p_val = (1 + sum(r >= rho_sync for r in shifted)) / (1 + len(shifts))
+        results[name] = (rho_sync, float(np.mean(shifted)), p_val)
+        print(f"  {name:<16} synchronized ρ {rho_sync:.4f} | mean shifted ρ {np.mean(shifted):.4f} | "
+              f"Δ {rho_sync - np.mean(shifted):+.4f} | p = {p_val:.3f} ({len(shifts)} shifts)")
 
-    # Shift futures within each continuous scene sequence by k steps
-    unique_scenes = list(dict.fromkeys(test_scenes))
-    shifted_rhos = []
-
-    for shift in range(1, 15):
-        shifted_futures = []
-        for s in unique_scenes:
-            s_idx = [i for i, name in enumerate(test_scenes) if name == s]
-            s_fut = test_future[s_idx]
-            n_s = len(s_fut)
-            # Circular shift by 'shift' steps within this scene
-            idx_shifted = [(i + shift) % n_s for i in range(n_s)]
-            shifted_futures.append(s_fut[idx_shifted])
-
-        shifted_futures = torch.cat(shifted_futures, dim=0)
-        rho_shuffled = centered_cosine_similarity(z_pred, shifted_futures, mu=mu_train)
-        shifted_rhos.append(rho_shuffled)
-
-    mean_shuffled_rho = float(np.mean(shifted_rhos))
-    p_val = float(np.mean([r >= rho_true for r in shifted_rhos]))
-    passed = rho_true > (mean_shuffled_rho + 0.10)
-
-    print(f"  Synchronized Future Centered ρ : {rho_true:.4f}")
-    print(f"  Within-Scene Shifted ρ (Mean)   : {mean_shuffled_rho:.4f}")
-    print(f"  Temporal Synchronization Delta  : +{rho_true - mean_shuffled_rho:.4f}")
-    print(pass_fail(passed, rho_true - mean_shuffled_rho, 0.10))
+    m_sync, m_shift, m_p = results["LatentPredictor"]
+    c_sync = results["Copy-the-past"][0]
+    passed = (m_sync - m_shift) >= T1_MIN_DELTA and m_p <= T1_MAX_PVAL and m_sync >= c_sync + T1_MIN_MARGIN
+    print(f"  Needs Δ ≥ {T1_MIN_DELTA}, p ≤ {T1_MAX_PVAL}, and synchronized ρ ≥ copy-the-past + {T1_MIN_MARGIN} "
+          f"→ {verdict(passed)}")
     return passed
 
 
 # ---------------------------------------------------------------------------
-# TEST 2: Effective Rank Check (Finding P1-2)
+# TEST 2: Effective rank (sanity)
 # ---------------------------------------------------------------------------
-def test_effective_rank_test(predictor, test_past, device) -> bool:
-    print_header(2, "Effective Rank Check (Finding P1-2)")
-    with torch.no_grad():
-        z_pred = predictor(test_past.to(device)).cpu()
-
-    rank_pred = effective_rank(z_pred)
-    rank_past = effective_rank(test_past)
+def test_effective_rank(split, z_pred) -> bool:
+    print_header(2, "Effective rank (sanity check, not evidence)")
+    rank_pred = effective_rank(to_vector(z_pred))
+    rank_copy = effective_rank(to_vector(split.z_past))
     passed = rank_pred >= T2_MIN_RANK
-
-    print(f"  Test Embeddings Effective Rank : {rank_pred:.2f} / 768.0")
-    print(f"  Copy-the-Past Effective Rank   : {rank_past:.2f} / 768.0")
-    print(pass_fail(passed, rank_pred, T2_MIN_RANK))
+    print(f"  LatentPredictor rank {rank_pred:.2f} / 768 | copy-the-past rank {rank_copy:.2f} / 768")
+    print(f"  Needs ≥ {T2_MIN_RANK} → {verdict(passed)} (copy-the-past {verdict(rank_copy >= T2_MIN_RANK)})")
     return passed
 
 
 # ---------------------------------------------------------------------------
-# TEST 3: Frozen Frame Ablation (Finding P1-3)
+# TEST 3: No drift on a frozen frame (sanity)
 # ---------------------------------------------------------------------------
-def test_frozen_frame_ablation_test(predictor, device) -> bool:
-    print_header(3, "Static Zero-Motion Continuity (Finding P1-3)")
-    sample_dir = os.path.join(DATA_ROOT, "samples", "CAM_FRONT")
-    sorted_files = sorted(os.listdir(sample_dir))
-    sample_file = os.path.join(sample_dir, sorted_files[0])
+def test_frozen_frame(ctx, split, device) -> bool | None:
+    print_header(3, "No drift on a frozen frame (sanity check, not evidence)")
+    try:
+        from PIL import Image
+        from torchvision import transforms
+        from src.model import VJEPAEncoder
 
+        encoder = VJEPAEncoder().to(device).eval()
+    except (ImportError, FileNotFoundError) as exc:
+        print(f"  Skipped: encoder unavailable ({exc})")
+        return None
+
+    rel_path = ctx.cache["pairs"][int(split.rows[0])]["past_paths"][-1]
     transform = transforms.Compose([
         transforms.Resize((384, 384)),
         transforms.ToTensor(),
-        transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])
+        transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
     ])
-    img = Image.open(sample_file).convert("RGB")
-    frame = transform(img).to(device)  # [3, 384, 384]
-    # Replicate single photo 8 times temporally: [1, 8, 3, 384, 384]
-    static_clip = frame.unsqueeze(0).repeat(8, 1, 1, 1).unsqueeze(0)
+    frame = transform(Image.open(os.path.join(ctx.data_root, rel_path)).convert("RGB")).to(device)
+    static_clip = frame.unsqueeze(0).repeat(ctx.cache["clip_len"], 1, 1, 1).unsqueeze(0)
 
-    encoder = VJEPAEncoder().to(device)
-    encoder.eval()
-
+    cfg = ctx.cfg
     with torch.no_grad():
-        z_static = encoder(static_clip)
-        z_pred_static = predictor(z_static)
-
-    cos_sim = cosine_similarity(z_pred_static.cpu(), z_static.cpu())
-    passed = cos_sim >= T3_MIN_COS
-
-    print(f"  Deterministic Frame Evaluated   : {sorted_files[0]}")
-    print(f"  Zero-Motion Continuity Cosine   : {cos_sim:.4f}  (need >= {T3_MIN_COS:.2f})")
-    print(pass_fail(passed, cos_sim, T3_MIN_COS))
+        z_static = encoder(static_clip, pooling=cfg.pooling, grid=cfg.grid)
+        x = z_static.unsqueeze(1).repeat_interleave(cfg.context_len, dim=1) if cfg.context_len > 1 else z_static
+        z_pred = ctx.model(x, torch.zeros(1, 2, device=device))
+    cos = cosine_similarity(to_vector(z_pred).cpu(), to_vector(z_static).cpu())
+    passed = cos >= T3_MIN_COS
+    print(f"  Frame {rel_path}")
+    print(f"  Cosine(prediction, frozen input) {cos:.4f} (copy-the-past: 1.0000 by definition)")
+    print(f"  Needs ≥ {T3_MIN_COS} → {verdict(passed)}")
     return passed
 
 
 # ---------------------------------------------------------------------------
-# TEST 4: Real Dynamic Motion Progression Probe (Finding P1-4)
+# TEST 4: Moving vs. stationary probe
 # ---------------------------------------------------------------------------
-def test_linear_probe_test(predictor, test_past, test_future, test_scenes, device) -> bool:
-    print_header(4, "Dynamic Physical Motion Probe with GroupKFold (Finding P1-4)")
-    from eval_probe_pose import extract_ego_displacements_and_past
-    from src.dataset import NuScenesLatentDataset
+def test_motion_probe(ctx, split, z_pred, device) -> bool:
+    print_header(4, "Moving vs. stationary probe fit on training scenes (evidence)")
+    from sklearn.linear_model import RidgeClassifier
+    from sklearn.preprocessing import StandardScaler
 
-    dataset = NuScenesLatentDataset(
-        dataroot=DATA_ROOT,
-        version="v1.0-mini",
-        clip_len=8,
-        step=2,
-        use_sweeps=True,
-        target_hz=None,
-        verbose=False,
-    )
-    _, disp_future = extract_ego_displacements_and_past(dataset)
-    speed = np.linalg.norm(disp_future, axis=1) / (8 * 0.0843)  # physical speed in m/s
-    moving = (speed > 1.0).astype(int)  # moving vs stationary/crawl threshold: 1.0 m/s (~3.6 km/h)
+    def labels(s):
+        speed = s.ego_future.norm(dim=1) / s.future_duration.clamp_min(1e-6)
+        return (speed > MOVING_SPEED_MPS).long().numpy()
 
-    with torch.no_grad():
-        z_pred = predictor(test_past.to(device)).cpu().numpy()
+    y_tr, y = labels(ctx.train), labels(split)
+    if len(np.unique(y_tr)) < 2:
+        print("  Training scenes contain only one class; cannot fit the probe.")
+        return False
+    majority = max(np.mean(y), 1 - np.mean(y))
+    print(f"  Moving (> {MOVING_SPEED_MPS} m/s): train {y_tr.mean():.1%} of {len(y_tr)} | "
+          f"eval {y.mean():.1%} of {len(y)} → majority-class accuracy {majority:.4f}")
 
-    cache = torch.load(PRETRAINED_CACHE, map_location="cpu")
-    scene_names = cache["scene_names"]
-    test_scenes_set = set(test_scenes)
-    test_mask = np.array([s in test_scenes_set for s in scene_names])
+    def probe_acc(train_feats, eval_feats):
+        scaler = StandardScaler().fit(train_feats)
+        clf = RidgeClassifier(alpha=100.0).fit(scaler.transform(train_feats), y_tr)
+        return clf.score(scaler.transform(eval_feats), y)
 
-    y_test = moving[test_mask]
-    unique_scenes = list(dict.fromkeys(test_scenes))
-    groups = np.array([unique_scenes.index(s) for s in test_scenes])
-
-    X_test = StandardScaler().fit_transform(z_pred)
-
-    gkf = GroupKFold(n_splits=len(unique_scenes))
-    accs = []
-    for train_idx, val_idx in gkf.split(X_test, y_test, groups):
-        clf = RidgeClassifier(alpha=100.0)
-        clf.fit(X_test[train_idx], y_test[train_idx])
-        accs.append(clf.score(X_test[val_idx], y_test[val_idx]))
-
-    mean_acc = float(np.mean(accs))
-    passed = mean_acc >= T4_MIN_ACC
-
-    print(f"  Dynamic Moving/Stationary Probe : {mean_acc:.4f} accuracy across unseen test logs")
-    print(pass_fail(passed, mean_acc, T4_MIN_ACC))
+    tr_pred = predict(ctx.model, ctx.train, device)
+    acc_model = probe_acc(tr_pred.flatten(1).numpy(), z_pred.flatten(1).numpy())
+    acc_copy = probe_acc(ctx.train.z_past.flatten(1).numpy(), split.z_past.flatten(1).numpy())
+    bar = max(acc_copy, majority) + T4_MIN_MARGIN
+    passed = acc_model >= T4_MIN_ACC and acc_model >= bar
+    print(f"  Probe on predictions {acc_model:.4f} | probe on z_past {acc_copy:.4f}")
+    print(f"  Needs ≥ {T4_MIN_ACC} and ≥ max(z_past, majority) + {T4_MIN_MARGIN} = {bar:.4f} → {verdict(passed)}")
     return passed
 
 
 def main():
+    args = add_eval_args(argparse.ArgumentParser(description="LatentDrive reality checks")).parse_args()
     set_seed(7)
     device = get_device()
-    print(f"\n{'='*65}")
-    print("  LatentDrive — Scientific Reality Verification Suite")
-    print(f"{'='*65}")
-    print(f"  Device : {device}")
 
-    predictor = load_predictor(device)
-    data = load_partitions(device)
+    ctx = load_eval_context(args.ckpt_path, args.cache_path, args.data_root, device)
+    warn_if_test(args.split, "test_reality.py")
+    # Test 1 needs consecutive pairs; the others use non-overlapping pairs unless --all_pairs
+    seq_split = ctx.split(args.split, non_overlapping=False)
+    split = ctx.split(args.split, non_overlapping=not args.all_pairs)
+    if len(split) == 0:
+        sys.exit(f"No {args.split} pairs available for this configuration.")
 
-    print(f"  Validation split size: {len(data['test_past'])} held-out pairs (Scenes: {list(set(data['test_scenes']))})")
+    print(f"\n{'='*72}\n  LatentDrive — Reality Checks\n{'='*72}")
+    print(f"  Predictor : {ctx.cfg}")
+    print(f"  {split_summary(ctx, args.split, split)}")
 
-    r1 = test_within_scene_permutation(predictor, data["test_past"], data["test_future"], data["test_scenes"], data["mu_train"], device)
-    r2 = test_effective_rank_test(predictor, data["test_past"], device)
-    r3 = test_frozen_frame_ablation_test(predictor, device)
-    r4 = test_linear_probe_test(predictor, data["test_past"], data["test_future"], data["test_scenes"], device)
+    r1 = test_within_scene_shift(ctx, seq_split, predict(ctx.model, seq_split, device), device)
+    z_pred = predict(ctx.model, split, device)
+    r2 = test_effective_rank(split, z_pred)
+    r3 = test_frozen_frame(ctx, split, device)
+    r4 = test_motion_probe(ctx, split, z_pred, device)
 
-    all_pass = all([r1, r2, r3, r4])
-    print(f"\n{'='*65}")
-    if all_pass:
-        print("  ALL 4 REALITY VERIFICATION TESTS PASSED.")
+    print(f"\n{'='*72}")
+    print(f"  Evidence tests : shift {verdict(r1)} | motion probe {verdict(r4)}")
+    print(f"  Sanity checks  : rank {verdict(r2)} | no drift {verdict(r3)}")
+    if r1 and r4:
+        print("  The predictor shows temporal dynamics beyond copy-the-past.")
     else:
-        print("  SOME TESTS REVEALED INSUFFICIENT SEPARATION.")
-    print(f"{'='*65}\n")
+        print("  No evidence yet that the predictor learned dynamics beyond copy-the-past.")
+    print(f"{'='*72}\n")
 
 
 if __name__ == "__main__":

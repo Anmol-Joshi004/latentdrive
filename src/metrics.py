@@ -1,21 +1,28 @@
 """
 metrics.py — Training & Evaluation Metrics for LatentDrive
 ===========================================================
-Three metrics to monitor latent prediction quality:
+Metrics for latent prediction quality:
 
   1. cosine_similarity(z_pred, z_future)  → scalar in [-1, 1]
-     Measures directional alignment between predicted and true future latent.
-     Higher = better. Random baseline ≈ 0. Good model ≥ 0.5.
+     Raw directional alignment. Inflated (> 0.96 even for the mean predictor)
+     by the large component every driving frame shares.
 
-  2. effective_rank(Z_batch)              → scalar > 0
-     Measures how many latent dimensions are actually being used.
-     Low rank (< 10) = collapse. Healthy model ≥ 40.
+  2. centered_cosine_similarity(...)      → Pearson-style correlation after
+     subtracting the training-set centroid.
 
-  3. normalized_l2_error(z_pred, z_future) → scalar ≥ 0
-     Euclidean distance between predicted and true future, normalised by
-     the magnitude of the true future. 0 = perfect, 1 = error = signal.
+  3. r2_score_latent(...)                 → variance explained relative to the
+     training-set centroid (R² = 0 for predicting that centroid by construction).
 
-All functions:
+  4. effective_rank(Z_batch)              → scalar > 0
+     How many latent dimensions are in use. Low rank (< 10) = collapse.
+
+  5. normalized_l2_error(z_pred, z_future) → scalar ≥ 0
+     ||z_pred - z_future|| / ||z_future||. 0 = perfect.
+
+  6. scene_bootstrap_ci(...)              → confidence interval that resamples
+     whole scenes.
+
+All metric functions:
   - Accept [B, D] tensors (batch of latent vectors)
   - Return a plain Python float (easy to log / print)
   - Are @torch.no_grad() safe — do NOT affect gradients
@@ -99,6 +106,10 @@ def effective_rank(z: torch.Tensor, eps: float = 1e-8) -> float:
     # Singular values: [min(B, D)]
     # We use float32 for SVD stability on MPS
     _, S, _ = torch.linalg.svd(z_centered.float(), full_matrices=False)
+
+    # A constant batch has no spread at all; clamping would make it look uniform (max rank)
+    if S.max() <= 1e-5 * max(1.0, z.float().norm().item()):
+        return 1.0
 
     # Normalise to get a probability distribution
     S = S.clamp(min=eps)
@@ -232,6 +243,48 @@ def compute_all_metrics(z_pred: torch.Tensor, z_future: torch.Tensor, mu: torch.
         "effective_rank": effective_rank(z_pred),
         "norm_l2_error":  normalized_l2_error(z_pred, z_future),
     }
+
+
+# ---------------------------------------------------------------------------
+# Scene-level bootstrap confidence intervals
+# ---------------------------------------------------------------------------
+def scene_bootstrap_ci(
+    stat_fn,
+    groups: list[str],
+    n_boot: int = 1000,
+    seed: int = 0,
+    alpha: float = 0.05,
+) -> dict:
+    """
+    Percentile bootstrap that resamples whole scenes with replacement.
+
+    Pairs from the same scene are strongly correlated, so resampling individual
+    pairs would understate the uncertainty.
+
+    Args:
+        stat_fn : callable(rows: LongTensor) -> float, evaluated on a subset of rows
+        groups  : scene name of every row
+
+    Returns:
+        {"value", "low", "high", "n_scenes"}
+    """
+    import numpy as np
+
+    scenes = sorted(set(groups))
+    rows_by_scene = {s: [] for s in scenes}
+    for i, g in enumerate(groups):
+        rows_by_scene[g].append(i)
+    rows_by_scene = {s: torch.tensor(v, dtype=torch.long) for s, v in rows_by_scene.items()}
+
+    value = float(stat_fn(torch.arange(len(groups))))
+    rng = np.random.default_rng(seed)
+    stats = []
+    for _ in range(n_boot):
+        picks = rng.integers(0, len(scenes), size=len(scenes))
+        rows = torch.cat([rows_by_scene[scenes[k]] for k in picks])
+        stats.append(float(stat_fn(rows)))
+    low, high = np.quantile(stats, [alpha / 2, 1 - alpha / 2])
+    return {"value": value, "low": float(low), "high": float(high), "n_scenes": len(scenes)}
 
 
 # ---------------------------------------------------------------------------

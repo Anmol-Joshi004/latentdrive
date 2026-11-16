@@ -1,49 +1,46 @@
 """
-eval_test.py — Strictly One-Shot Test Set Evaluation (Finding P0-6)
-===================================================================
-Evaluates the frozen LatentWorldModel checkpoint strictly ONCE on the official,
-held-out nuScenes test scenes (mini_val: ['scene-0103', 'scene-0916']).
+eval_test.py — Held-Out Test Set Evaluation
+===========================================
+The only script that evaluates the official held-out test scenes by default.
 
-Key Properties:
-  - Strict log-disjoint partitioning via src/splits.py.
-  - Zero data leakage: training centroid μ_train computed strictly on train logs.
-  - Exact provenance logging: git commit hash and checkpoint SHA256 recorded.
-  - Unbiased comparison: LatentPredictor vs Copy-the-Past vs Predict-the-Mean.
+Key properties:
+  - Log-disjoint partitioning via src/splits.py; the training centroid μ_train
+    comes from training scenes only.
+  - Each predictor is rebuilt from the config stored in its checkpoint.
+  - Non-overlapping test pairs by default (neighbouring pairs from the sliding
+    window share most of their frames); --all_pairs uses every pair.
+  - One or more checkpoints (e.g. one per seed): reports each seed and the
+    mean ± std across seeds.
+  - 95% confidence intervals from a scene-level bootstrap, for every method
+    and for the model-minus-copy-the-past difference.
+  - Provenance: git commit, checkpoint SHA256s and the cache path are saved
+    to results/test_metrics.json.
 """
 
+import argparse
+import hashlib
+import json
 import os
 import sys
-import json
-import hashlib
-import subprocess
+
+import numpy as np
 import torch
-import torch.nn as nn
-from nuscenes.nuscenes import NuScenes
+import torch.nn.functional as F
 
 _PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _PROJECT_ROOT)
 
-from src.splits import get_mini_splits, get_trainval_splits
-from src.common import validate_cache, get_device, set_seed
-from src.model import LatentPredictor
+from src.common import get_device, get_git_revision_hash, set_seed
+from src.evaluation import add_eval_args, ensure_results_dir, load_eval_context, predict
 from src.metrics import (
-    cosine_similarity,
     centered_cosine_similarity,
-    r2_score_latent,
-    normalized_l2_error,
+    cosine_similarity,
     effective_rank,
+    normalized_l2_error,
+    r2_score_latent,
+    scene_bootstrap_ci,
 )
-
-
-def get_git_revision_hash() -> str:
-    try:
-        return subprocess.check_output(
-            ["git", "rev-parse", "HEAD"],
-            cwd=_PROJECT_ROOT,
-            stderr=subprocess.DEVNULL
-        ).decode("ascii").strip()
-    except Exception:
-        return "UNKNOWN_GIT_HASH"
+from src.model import to_vector
 
 
 def compute_file_sha256(path: str) -> str:
@@ -54,177 +51,135 @@ def compute_file_sha256(path: str) -> str:
     return h.hexdigest()
 
 
-def evaluate_test_set(
-    data_root: str | None = None,
-    version: str | None = None,
-    cache_path: str | None = None,
-    ckpt_path: str | None = None,
-):
+def point_metrics(pred: torch.Tensor, target: torch.Tensor, mu: torch.Tensor) -> dict:
+    return {
+        "mse": F.mse_loss(pred, target).item(),
+        "raw_cosine": cosine_similarity(pred, target),
+        "centered_rho": centered_cosine_similarity(pred, target, mu=mu),
+        "r2_vs_train_mean": r2_score_latent(pred, target, mu=mu),
+        "nle": normalized_l2_error(pred, target),
+    }
+
+
+def fmt_ci(ci: dict) -> str:
+    return f"{ci['value']:+.4f} [{ci['low']:+.4f}, {ci['high']:+.4f}]"
+
+
+def main():
+    parser = add_eval_args(argparse.ArgumentParser(description="Evaluate LatentDrive on the held-out test set"),
+                           default_split="test", multi_ckpt=True)
+    parser.add_argument("--n_boot", type=int, default=1000, help="Scene-bootstrap resamples")
+    args = parser.parse_args()
+
     set_seed(7)
     device = get_device()
-    ckpt_path = ckpt_path or os.path.join(_PROJECT_ROOT, "results", "checkpoints", "best_model.pt")
-    cache_path = cache_path or os.path.join(_PROJECT_ROOT, "data", "latents_pretrained_cache.pt")
-    data_root = data_root or os.path.join(_PROJECT_ROOT, "data", "nuscenes_mini")
-    version = version or ("v1.0-mini" if "mini" in data_root else "v1.0-trainval")
+    ctx = load_eval_context(args.ckpt_path, args.cache_path, args.data_root, device)
+    split = ctx.split(args.split, non_overlapping=not args.all_pairs)
+    if len(split) == 0:
+        sys.exit(f"No {args.split} pairs available for this configuration.")
 
-    if not os.path.exists(ckpt_path):
-        raise FileNotFoundError(f"Checkpoint missing at {ckpt_path}. Train the model first.")
-    if not os.path.exists(cache_path):
-        raise FileNotFoundError(f"Cache missing at {cache_path}. Run train.py or extraction first.")
+    mu = ctx.mu_train
+    target = to_vector(split.z_future)
+    copy_pred = to_vector(split.z_past)
+    mean_pred = mu.expand_as(target)
+    model_preds = [to_vector(predict(m.model, split, device)) for m in ctx.models]
+    scenes = sorted(set(split.scenes))
 
-    git_hash = get_git_revision_hash()
-    ckpt_sha256 = compute_file_sha256(ckpt_path)
+    print(f"\n{'='*92}")
+    print(f"  LatentDrive — Held-Out Evaluation on '{args.split}'")
+    print(f"{'='*92}")
+    print(f"  Git commit    : {get_git_revision_hash()}")
+    print(f"  Checkpoints   : {[m.path for m in ctx.models]}")
+    print(f"  Predictor     : {ctx.cfg}")
+    print(f"  Cache         : {ctx.cache_path} (dt={ctx.dt:.4f}s, lookahead={ctx.lookahead_s:.2f}s)")
+    print(f"  Pairs         : {len(split)} {'(all, overlapping)' if args.all_pairs else '(non-overlapping)'} "
+          f"across {len(scenes)} scenes {scenes}")
+    print(f"  Log disjoint  : train logs {ctx.split_info['train_logs']} ∩ test logs {ctx.split_info['test_logs']} = ∅")
 
-    print(f"\n{'='*78}")
-    print("  LatentDrive — Strictly One-Shot Test Set Evaluation (Finding P0-6)")
-    print(f"{'='*78}")
-    print(f"  Git Commit Hash : {git_hash}")
-    print(f"  Checkpoint SHA  : {ckpt_sha256[:16]}... (best_model.pt)")
-    print(f"  Evaluation Host : {device}")
+    # Point estimates
+    rows = {"Predict-the-mean": point_metrics(mean_pred, target, mu),
+            "Copy-the-past": point_metrics(copy_pred, target, mu)}
+    seed_rows = []
+    for m, pred in zip(ctx.models, model_preds):
+        r = point_metrics(pred, target, mu)
+        r["effective_rank"] = effective_rank(pred)
+        seed_rows.append(r)
+        rows[f"LatentPredictor ({os.path.basename(os.path.dirname(m.path)) or m.path})"] = r
 
-    # 1. Load and validate cache
-    cache = torch.load(cache_path, map_location="cpu")
-    validate_cache(cache)
+    header = f"{'Method':<34} | {'MSE':<9} | {'Raw cos':<8} | {'Centered ρ':<10} | {'R² (vs train mean)':<18} | {'NLE':<7}"
+    print(f"\n{header}\n{'-' * len(header)}")
+    for name, r in rows.items():
+        print(f"{name:<34} | {r['mse']:<9.6f} | {r['raw_cosine']:<8.4f} | {r['centered_rho']:<10.4f} | "
+              f"{r['r2_vs_train_mean']:<18.4f} | {r['nle']:<7.4f}")
+    if len(seed_rows) > 1:
+        agg = {k: (np.mean([r[k] for r in seed_rows]), np.std([r[k] for r in seed_rows])) for k in seed_rows[0]}
+        print(f"{'LatentPredictor mean ± std':<34} | {agg['mse'][0]:.6f}±{agg['mse'][1]:.1e} | "
+              f"centered ρ {agg['centered_rho'][0]:.4f}±{agg['centered_rho'][1]:.4f} | "
+              f"R² {agg['r2_vs_train_mean'][0]:.4f}±{agg['r2_vs_train_mean'][1]:.4f}")
+    print(f"  Effective rank of predictions: {np.mean([r['effective_rank'] for r in seed_rows]):.2f} / 768 "
+          f"(copy-the-past: {effective_rank(copy_pred):.2f})")
 
-    scene_names = cache["scene_names"]
-    z_past = cache["z_past"]
-    z_future = cache["z_future"]
-    dt = cache.get("dt", 0.0843)
-    clip_len = cache.get("clip_len", 8)
-    lookahead_s = dt * clip_len
+    # Scene-level bootstrap confidence intervals
+    def r2(pred, rws):
+        return r2_score_latent(pred[rws], target[rws], mu=mu)
 
-    print(f"  Cache Provenance: Model={cache.get('model_id')} | dt={dt:.4f}s | Step={lookahead_s:.2f}s lookahead")
+    def rho(pred, rws):
+        return centered_cosine_similarity(pred[rws], target[rws], mu=mu)
 
-    # 2. Resolve log-disjoint splits
-    nusc = NuScenes(version=version, dataroot=data_root, verbose=False)
-    split_info = get_mini_splits(nusc) if "mini" in version else get_trainval_splits(nusc, dataroot=data_root)
+    ci = {}
+    for name, fn in (("r2_vs_train_mean", r2), ("centered_rho", rho)):
+        ci[name] = {
+            "copy_the_past": scene_bootstrap_ci(lambda rws: fn(copy_pred, rws), split.scenes, args.n_boot),
+            "latent_predictor": scene_bootstrap_ci(
+                lambda rws: float(np.mean([fn(p, rws) for p in model_preds])), split.scenes, args.n_boot),
+            "model_minus_copy": scene_bootstrap_ci(
+                lambda rws: float(np.mean([fn(p, rws) - fn(copy_pred, rws) for p in model_preds])),
+                split.scenes, args.n_boot),
+        }
 
-    train_scenes = set(split_info["train"])
-    test_scenes  = set(split_info["test"])
+    print(f"\n  95% scene-bootstrap intervals ({args.n_boot} resamples, {len(scenes)} scenes; "
+          f"model = mean over {len(model_preds)} checkpoint(s))")
+    for name, d in ci.items():
+        print(f"    {name:<18} copy {fmt_ci(d['copy_the_past'])} | model {fmt_ci(d['latent_predictor'])} | "
+              f"model − copy {fmt_ci(d['model_minus_copy'])}")
+    if len(scenes) < 5:
+        print(f"  [!] Only {len(scenes)} scenes: a scene bootstrap this small is unreliable and can look "
+              "deceptively narrow. Use the trainval split for trustworthy intervals.")
 
-    print(f"\n[Splits Verification]")
-    print(f"  Train Scenes ({len(train_scenes)}) : {sorted(list(train_scenes))}")
-    print(f"  Test Scenes  ({len(test_scenes)}) : {sorted(list(test_scenes))} (UNTOUCHED UNTIL NOW)")
-    print(f"  Log Disjointness Verified        : Train logs {split_info['train_logs']} ∩ Test logs {split_info['test_logs']} == ∅")
-
-    train_mask = torch.tensor([s in train_scenes for s in scene_names], dtype=torch.bool)
-    test_mask  = torch.tensor([s in test_scenes for s in scene_names], dtype=torch.bool)
-
-    tr_past, tr_future     = z_past[train_mask], z_future[train_mask]
-    test_past, test_future = z_past[test_mask], z_future[test_mask]
-
-    print(f"\n[Data Partitioning]")
-    print(f"  Training Pairs   : {len(tr_past)} pairs across {len(train_scenes)} scenes")
-    print(f"  Test Pairs       : {len(test_past)} pairs across {len(test_scenes)} scenes")
-
-    # 3. Compute training centroid strictly on training scenes
-    mu_train = tr_future.float().mean(dim=0, keepdim=True)
-
-    # 4. Load predictor only (fast, lightweight, no unnecessary encoder load)
-    ckpt = torch.load(ckpt_path, map_location="cpu")
-    predictor = LatentPredictor(embed_dim=768, hidden_dim=512, num_layers=3, num_heads=8).to(device)
-    predictor.load_state_dict(ckpt["predictor"], strict=True)
-    predictor.eval()
-
-    # 5. Model Inference on Test Set
-    with torch.no_grad():
-        test_pred = predictor(test_past.to(device)).cpu()
-
-    # 6. Compute Metrics for Baselines and Model
-    # A) Baseline 1: Copy-the-Past (Static Car)
-    b1_raw   = cosine_similarity(test_past, test_future)
-    b1_cent  = centered_cosine_similarity(test_past, test_future, mu=mu_train)
-    b1_r2    = r2_score_latent(test_past, test_future, mu=mu_train)
-    b1_nle   = normalized_l2_error(test_past, test_future)
-    b1_mse   = nn.MSELoss()(test_past, test_future).item()
-
-    # B) Baseline 2: Predict-the-Mean (Dataset Centroid)
-    b2_pred  = mu_train.expand_as(test_future)
-    b2_raw   = cosine_similarity(b2_pred, test_future)
-    b2_cent  = centered_cosine_similarity(b2_pred, test_future, mu=mu_train)
-    b2_r2    = r2_score_latent(b2_pred, test_future, mu=mu_train)
-    b2_nle   = normalized_l2_error(b2_pred, test_future)
-    b2_mse   = nn.MSELoss()(b2_pred, test_future).item()
-
-    # C) LatentPredictor (Ours)
-    m_raw    = cosine_similarity(test_pred, test_future)
-    m_cent   = centered_cosine_similarity(test_pred, test_future, mu=mu_train)
-    m_r2     = r2_score_latent(test_pred, test_future, mu=mu_train)
-    m_nle    = normalized_l2_error(test_pred, test_future)
-    m_mse    = nn.MSELoss()(test_pred, test_future).item()
-    m_rank   = effective_rank(test_pred)
-
-    # 7. Print Publication Table
-    print(f"\n{'='*78}")
-    print(f"  HELD-OUT TEST SET RESULTS (Lookahead = {lookahead_s:.2f}s | N = {len(test_past)} pairs)")
-    print(f"{'='*78}")
-    print(f"{'Method':<28} | {'MSE Loss':<10} | {'Raw Cos':<9} | {'Centered ρ':<11} | {'Test R²':<9} | {'NLE':<8}")
-    print("-" * 88)
-    print(f"{'Predict-the-Mean':<28} | {b2_mse:<10.6f} | {b2_raw:<9.4f} | {b2_cent:<11.4f} | {b2_r2:<9.4f} | {b2_nle:<8.4f}")
-    print(f"{'Copy-the-Past (Static)':<28} | {b1_mse:<10.6f} | {b1_raw:<9.4f} | {b1_cent:<11.4f} | {b1_r2:<9.4f} | {b1_nle:<8.4f}")
-    print(f"{'LatentPredictor (Ours)':<28} | {m_mse:<10.6f} | {m_raw:<9.4f} | {m_cent:<11.4f} | {m_r2:<9.4f} | {m_nle:<8.4f}")
-    print("-" * 88)
-    print(f"  Effective Rank of Predicted Embeddings : {m_rank:.2f} / 768.0")
-
-    beats_copy = (m_r2 >= b1_r2) and (m_cent >= b1_cent)
-    if beats_copy:
-        print(f"  ✓ Pass Criterion Met: LatentPredictor matches or outperforms Copy-the-Past on held-out test roads.")
+    diff = ci["r2_vs_train_mean"]["model_minus_copy"]
+    if diff["low"] > 0:
+        verdict = "LatentPredictor beats copy-the-past (R² difference interval above 0)."
+    elif diff["high"] < 0:
+        verdict = "LatentPredictor is worse than copy-the-past (R² difference interval below 0)."
     else:
-        print(f"  ✗ Attention: LatentPredictor did not beat Copy-the-Past on held-out test roads.")
-    print(f"{'='*78}\n")
+        verdict = "LatentPredictor and copy-the-past are not distinguishable (R² difference interval includes 0)."
+    print(f"\n  Verdict: {verdict}\n{'='*92}\n")
 
-    # 8. Save permanent test metrics artifact
-    results_dir = os.path.join(_PROJECT_ROOT, "results")
-    os.makedirs(results_dir, exist_ok=True)
-    report_path = os.path.join(results_dir, "test_metrics.json")
     report = {
-        "git_hash": git_hash,
-        "checkpoint_sha256": ckpt_sha256,
-        "epoch": ckpt.get("epoch"),
-        "lookahead_seconds": round(lookahead_s, 4),
-        "test_scenes": sorted(list(test_scenes)),
-        "n_test_pairs": len(test_past),
-        "copy_the_past": {
-            "mse": round(b1_mse, 6),
-            "raw_cosine": round(b1_raw, 4),
-            "centered_rho": round(b1_cent, 4),
-            "r2": round(b1_r2, 4),
-            "nle": round(b1_nle, 4),
-        },
-        "predict_the_mean": {
-            "mse": round(b2_mse, 6),
-            "raw_cosine": round(b2_raw, 4),
-            "centered_rho": round(b2_cent, 4),
-            "r2": round(b2_r2, 4),
-            "nle": round(b2_nle, 4),
-        },
-        "latent_predictor": {
-            "mse": round(m_mse, 6),
-            "raw_cosine": round(m_raw, 4),
-            "centered_rho": round(m_cent, 4),
-            "r2": round(m_r2, 4),
-            "nle": round(m_nle, 4),
-            "effective_rank": round(m_rank, 2),
-        },
-        "beats_copy_the_past": beats_copy,
+        "git_hash": get_git_revision_hash(),
+        "split": args.split,
+        "non_overlapping": not args.all_pairs,
+        "cache_path": ctx.cache_path,
+        "dt_seconds": ctx.dt,
+        "lookahead_seconds": round(ctx.lookahead_s, 4),
+        "predictor_config": ctx.cfg.to_dict(),
+        "checkpoints": [
+            {"path": m.path, "sha256": compute_file_sha256(m.path), "epoch": m.ckpt.get("epoch"),
+             "seed": m.ckpt.get("seed")}
+            for m in ctx.models
+        ],
+        "scenes": scenes,
+        "n_pairs": len(split),
+        "point_metrics": rows,
+        "bootstrap_ci_95": ci,
+        "verdict": verdict,
     }
+    report_path = os.path.join(ensure_results_dir(), "test_metrics.json" if args.split == "test"
+                               else f"{args.split}_metrics.json")
     with open(report_path, "w") as f:
         json.dump(report, f, indent=2)
-    print(f"[+] Saved authoritative test report to: {report_path}")
+    print(f"[+] Saved report to: {report_path}")
 
 
 if __name__ == "__main__":
-    import argparse
-    parser = argparse.ArgumentParser(description="Evaluate LatentDrive One-Shot Test Set")
-    parser.add_argument("--data_root", type=str, default=None, help="Dataset root directory")
-    parser.add_argument("--version", type=str, default=None, help="nuScenes version (e.g. v1.0-mini, v1.0-trainval)")
-    parser.add_argument("--cache_path", type=str, default=None, help="Path to latent cache (.pt)")
-    parser.add_argument("--ckpt_path", type=str, default=None, help="Path to model checkpoint (.pt)")
-    args = parser.parse_args()
-
-    evaluate_test_set(
-        data_root=args.data_root,
-        version=args.version,
-        cache_path=args.cache_path,
-        ckpt_path=args.ckpt_path,
-    )
+    main()

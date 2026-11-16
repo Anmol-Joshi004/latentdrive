@@ -26,13 +26,13 @@ import numpy as np
 # Add project root to path
 _PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _PROJECT_ROOT)
+from src.config import DataConfig
 from src.dataset import NuScenesLatentDataset
 
 # ---------------------------------------------------------------------------
-# Config
+# Config — the same sampling defaults extract_latents.py uses
 # ---------------------------------------------------------------------------
-DATAROOT = os.path.join(os.path.dirname(__file__), "data", "nuscenes_mini")
-VERSION  = "v1.0-mini"
+DATA_CFG = DataConfig()
 OUT_DIR  = os.path.join(os.path.dirname(__file__), "results")
 os.makedirs(OUT_DIR, exist_ok=True)
 
@@ -52,12 +52,14 @@ def main():
     # ------------------------------------------------------------------
     # 1. Load Dataset
     # ------------------------------------------------------------------
-    print("\n[1/4] Loading nuScenes mini dataset...")
+    print(f"\n[1/4] Loading nuScenes ({DATA_CFG.version}) from {DATA_CFG.data_root}...")
     dataset = NuScenesLatentDataset(
-        dataroot=DATAROOT,
-        version=VERSION,
-        clip_len=8,
-        step=1,
+        dataroot=DATA_CFG.data_root,
+        version=DATA_CFG.version,
+        clip_len=DATA_CFG.clip_len,
+        step=DATA_CFG.step,
+        use_sweeps=DATA_CFG.use_sweeps,
+        target_hz=DATA_CFG.target_hz,
         verbose=True,
     )
 
@@ -65,9 +67,11 @@ def main():
     # 2. Basic Stats
     # ------------------------------------------------------------------
     print("\n[2/4] Dataset Statistics:")
+    clip_len = DATA_CFG.clip_len
+    span = dataset.pairs_records[0]["future_timestamps"][-1] - dataset.pairs_records[0]["past_timestamps"][0]
     print(f"  Total (past, future) pairs : {len(dataset)}")
-    print(f"  Frames per clip            : 8 past + 8 future = 16 total")
-    print(f"  Approx. real time covered  : ~4s per pair (at 2Hz keyframe rate)")
+    print(f"  Frames per clip            : {clip_len} past + {clip_len} future = {2 * clip_len} total")
+    print(f"  Real time covered          : {span:.2f}s for pair #0")
 
     # ------------------------------------------------------------------
     # 3. Inspect One Sample — Shapes and Paths

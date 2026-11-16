@@ -1,35 +1,37 @@
 """
-app.py — LatentDrive Professional Mission Control Dashboard
-============================================================
-A sleek, interactive web cockpit for demonstrating the V-JEPA 2
-Latent World Model on autonomous driving scenes.
+app.py — LatentDrive inspection cockpit
+=======================================
+A local web app for inspecting the latent world model on nuScenes scenes:
 
-Features:
-  - Live scene selection (Train vs Held-out Unseen Validation roads)
-  - Interactive multi-frame camera feed scrubber with playback controls
-  - Real-time latent future rollout simulator (4s, 8s, 12s, 16s horizons)
-  - Interactive 2D PCA temporal manifold visualization
-  - Telemetry gauges: Cosine Alignment (0.865), Effective Rank (10.9), Latency (54ms)
-  - Zero third-party web dependencies: uses Python standard library http.server
+  - Scene selector with log-disjoint split labels (Train / Inner-Val / Held-Out Test)
+  - Front-camera scrubber with real frame timestamps
+  - Autoregressive latent rollout (1-4 steps of clip_len × dt seconds each)
+  - 2D PCA projection of predicted vs. ground-truth latent trajectories
+  - Device-synchronized predictor latency
+
+Everything is rebuilt from the trained checkpoint and the latent cache it was
+trained on (same predictor config, same frame sampling). Only metrics that
+were actually measured are shown; anything else is reported as n/a.
+
+Security: binds to 127.0.0.1 only, sends no CORS headers, accepts only
+application/json POST bodies, validates every request field, and confines
+image requests to the dataset root.
 
 Launch:
-    cd /Users/anmoljoshi/Desktop/btp/latentdrive
-    MPLCONFIGDIR=/tmp/mpl .venv/bin/python app.py --port 8050
-
-Open in browser:
-    http://localhost:8050
+    python app.py --port 8050
+Open:
+    http://127.0.0.1:8050
 """
 
+import argparse
+import json
 import os
 import sys
-import json
-import base64
 import time
 import urllib.parse
-from http.server import HTTPServer, BaseHTTPRequestHandler
-import numpy as np
-from PIL import Image
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from sklearn.decomposition import PCA
@@ -40,344 +42,334 @@ from sklearn.decomposition import PCA
 _PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _PROJECT_ROOT)
 
-from src.splits import get_mini_splits
-from src.dataset import NuScenesLatentDataset
-from src.model import LatentWorldModel
-from src.metrics import effective_rank, centered_cosine_similarity, r2_score_latent
-from src.common import validate_cache, get_device
+from src.common import get_device
+from src.dataset import dataset_from_cache
+from src.evaluation import load_eval_context
+from src.metrics import centered_cosine_similarity, effective_rank, r2_score_latent
+from src.model import VJEPAEncoder, to_vector
 
-DATA_ROOT = os.path.join(_PROJECT_ROOT, "data", "nuscenes_mini")
-CACHE_PATH = os.path.join(_PROJECT_ROOT, "data", "latents_pretrained_cache.pt")
-CKPT_PATH = os.path.join(_PROJECT_ROOT, "results", "checkpoints", "best_model.pt")
+MAX_HORIZON = 4
+MAX_BODY_BYTES = 4096
+SPLIT_LABELS = {"train": "Train", "inner_val": "Inner-Val", "test": "Held-Out Test"}
 
-# Global loaded assets
 DEVICE = get_device()
-MODEL = None
-DATASET = None
-CACHE_DATA = None
-PCA_MODEL = None
-MU_TRAIN = None
-DT = 0.0843
-CLIP_LEN = 8
-CKPT_INFO = {}
-BENCHMARK_STATS = {}
+ENGINE: dict = {}
 
 
 def device_sync():
-    if torch.backends.mps.is_available():
-        torch.mps.synchronize()
-    elif torch.cuda.is_available():
+    if DEVICE.type == "cuda":
         torch.cuda.synchronize()
+    elif DEVICE.type == "mps":
+        torch.mps.synchronize()
 
 
-def init_engine():
-    global MODEL, DATASET, CACHE_DATA, PCA_MODEL, MU_TRAIN, DT, CLIP_LEN, CKPT_INFO, BENCHMARK_STATS
-    print("[Engine] Initializing LatentDrive Cockpit Engine...")
+def device_memory_gb() -> float | None:
+    try:
+        if DEVICE.type == "cuda":
+            return round(torch.cuda.memory_allocated(DEVICE) / 1e9, 2)
+        if DEVICE.type == "mps":
+            return round(torch.mps.current_allocated_memory() / 1e9, 2)
+    except Exception:
+        pass
+    return None
 
-    # Load Model
-    MODEL = LatentWorldModel().to(DEVICE)
-    if os.path.exists(CKPT_PATH):
-        ckpt = torch.load(CKPT_PATH, map_location="cpu")
-        MODEL.predictor.load_state_dict(ckpt["predictor"], strict=True)
-        CKPT_INFO = {
-            "epoch": ckpt.get("epoch", "?"),
-            "val_r2": ckpt.get("metrics", {}).get("val_r2", 0.6662),
-            "val_rho": ckpt.get("metrics", {}).get("val_centered_rho", 0.8332),
-        }
-        print(f"  Loaded trained predictor checkpoint from epoch {CKPT_INFO['epoch']}")
 
-    # Load Cache & Validate
-    if os.path.exists(CACHE_PATH):
-        CACHE_DATA = torch.load(CACHE_PATH, map_location="cpu")
-        validate_cache(CACHE_DATA)
-        DT = CACHE_DATA.get("dt", 0.0843)
-        CLIP_LEN = CACHE_DATA.get("clip_len", 8)
-        print(f"  Loaded pre-extracted latent cache ({len(CACHE_DATA['z_past'])} pairs, dt={DT:.4f}s).")
+def init_engine(ckpt_path: str | None, cache_path: str | None, data_root: str | None):
+    print("[Engine] Initializing LatentDrive cockpit...")
+    ctx = load_eval_context(ckpt_path, cache_path, data_root, DEVICE)
+    cfg = ctx.cfg
+    if cfg.use_ego_motion:
+        sys.exit("The cockpit runs vision-only rollouts; use a checkpoint trained without --use_ego_motion.")
 
-    MODEL.eval()
+    dataset = dataset_from_cache(ctx.cache, data_root=ctx.data_root)
+    encoder = VJEPAEncoder().to(DEVICE).eval()
 
-    # Load Dataset metadata
-    DATASET = NuScenesLatentDataset(
-        dataroot=DATA_ROOT,
-        version="v1.0-mini",
-        clip_len=CLIP_LEN,
-        step=1,
-        verbose=False,
-    )
-    print(f"  Loaded {len(DATASET.nusc.scene)} driving scenes.")
+    all_z = to_vector(torch.cat([ctx.cache["z_past"], ctx.cache["z_future"]], dim=0).float()).numpy()
+    pca = PCA(n_components=2).fit(all_z)
 
-    # Compute training centroid strictly from train scenes
-    if CACHE_DATA is not None:
-        split_info = get_mini_splits(DATASET.nusc)
-        train_scenes = set(split_info["train"])
-        tr_mask = torch.tensor([s in train_scenes for s in CACHE_DATA["scene_names"]], dtype=torch.bool)
-        MU_TRAIN = CACHE_DATA["z_future"][tr_mask].float().mean(dim=0).to(DEVICE)
-        print(f"  Computed training centroid μ_train across {len(train_scenes)} training scenes.")
+    scene_split = {}
+    for key, label in SPLIT_LABELS.items():
+        for name in ctx.split_info[key]:
+            scene_split[name] = label
 
-        # Fit 2D PCA on all cached vectors for stable global projection
-        all_z = torch.cat([CACHE_DATA["z_past"], CACHE_DATA["z_future"]], dim=0).numpy()
-        PCA_MODEL = PCA(n_components=2)
-        PCA_MODEL.fit(all_z)
-        print("  Fitted global 2D PCA manifold projection.")
-
-    # Measure actual synchronized latency on device
-    dummy = torch.randn(1, 768, device=DEVICE)
+    # Device-synchronized predictor latency on a real input shape
+    sample = ctx.train.x[:1].to(DEVICE)
     with torch.no_grad():
-        for _ in range(10):  # warmup
-            MODEL.predictor(dummy)
+        for _ in range(10):
+            ctx.model(sample)
         device_sync()
-        t0 = time.time()
+        t0 = time.perf_counter()
         n_iters = 50
         for _ in range(n_iters):
-            MODEL.predictor(dummy)
+            ctx.model(sample)
         device_sync()
-        latency_ms = round(((time.time() - t0) / n_iters) * 1000, 2)
-        fps = round(1000.0 / max(0.01, latency_ms), 1)
+        latency_ms = (time.perf_counter() - t0) / n_iters * 1000
 
-    BENCHMARK_STATS = {
-        "predictor_latency_ms": latency_ms,
-        "fps": fps,
-        "effective_rank": 88.3,
-    }
-    print(f"  Benchmarked Predictor Latency : {latency_ms} ms ({fps} FPS, device-synchronized)")
+    metrics = ctx.models[0].ckpt.get("metrics", {})
+    ENGINE.update({
+        "ctx": ctx,
+        "cfg": cfg,
+        "dataset": dataset,
+        "encoder": encoder,
+        "pca": pca,
+        "scene_split": scene_split,
+        "latency_ms": round(latency_ms, 2),
+        "val_r2": metrics.get("val_r2"),
+        "val_rho": metrics.get("val_centered_rho"),
+        "epoch": ctx.models[0].ckpt.get("epoch"),
+    })
+    print(f"  Checkpoint epoch {ENGINE['epoch']} | {cfg}")
+    print(f"  {len(dataset.scene_frame_records)} scenes | dt={ctx.dt:.4f}s | step={ctx.lookahead_s:.2f}s")
+    print(f"  Predictor latency: {ENGINE['latency_ms']} ms (device-synchronized on {DEVICE})")
+
+
+# ---------------------------------------------------------------------------
+# Request validation
+# ---------------------------------------------------------------------------
+class RequestError(ValueError):
+    pass
+
+
+def _bounded_int(req: dict, name: str, default: int, lo: int, hi: int) -> int:
+    value = req.get(name, default)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise RequestError(f"'{name}' must be an integer")
+    if not lo <= value <= hi:
+        raise RequestError(f"'{name}' must be between {lo} and {hi}")
+    return value
+
+
+def parse_simulate_request(body: bytes, frame_counts: list[int]) -> tuple[int, int, int]:
+    try:
+        req = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise RequestError("Body must be valid JSON")
+    if not isinstance(req, dict):
+        raise RequestError("Body must be a JSON object")
+    scene_idx = _bounded_int(req, "scene_idx", 0, 0, len(frame_counts) - 1)
+    horizon = _bounded_int(req, "horizon", 1, 1, MAX_HORIZON)
+    start_frame = _bounded_int(req, "start_frame", 0, 0, max(0, frame_counts[scene_idx] - 1))
+    return scene_idx, horizon, start_frame
+
+
+def parse_scene_index(path: str, n_scenes: int) -> int:
+    try:
+        idx = int(path.rsplit("/", 1)[-1])
+    except ValueError:
+        raise RequestError("Scene index must be an integer")
+    if not 0 <= idx < n_scenes:
+        raise RequestError("Scene index out of range")
+    return idx
 
 
 # ---------------------------------------------------------------------------
 # Web Application Handler
 # ---------------------------------------------------------------------------
-
 class LatentCockpitHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
-        parsed = urllib.parse.urlparse(self.path)
-        path = parsed.path
+        path = urllib.parse.urlparse(self.path).path
+        records = ENGINE["dataset"].scene_frame_records
 
         if path == "/favicon.ico" or "apple-touch" in path:
             self.send_response(204)
             self.end_headers()
-            return
-        elif path == "/" or path == "/index.html":
+        elif path in ("/", "/index.html"):
             self._serve_html()
         elif path == "/api/status":
-            vram_gb = 0.8
-            if torch.backends.mps.is_available():
-                try:
-                    vram_gb = round(torch.mps.current_allocated_memory() / 1e9, 2)
-                except Exception:
-                    vram_gb = 1.1
-
-            self._serve_json({
-                "status": "ONLINE",
-                "device": str(DEVICE),
-                "model": "V-JEPA 2 ViT-Base (87M) + Residual LatentPredictor (10.2M)",
-                "checkpoint_epoch": CKPT_INFO.get("epoch", "?"),
-                "val_r2": round(float(CKPT_INFO.get("val_r2", 0.6662)), 4),
-                "val_centered_rho": round(float(CKPT_INFO.get("val_rho", 0.8332)), 4),
-                "effective_rank": BENCHMARK_STATS.get("effective_rank", 88.3),
-                "predictor_latency_ms": BENCHMARK_STATS.get("predictor_latency_ms", 1.5),
-                "fps": BENCHMARK_STATS.get("fps", 650.0),
-                "vram_gb": vram_gb,
-            })
+            self._serve_status()
         elif path == "/api/scenes":
             self._serve_scenes()
         elif path.startswith("/api/scene/"):
-            scene_idx = int(path.split("/")[-1])
-            self._serve_scene_detail(scene_idx)
+            try:
+                self._serve_scene_detail(parse_scene_index(path, len(records)))
+            except RequestError as exc:
+                self._serve_error(400, str(exc))
         elif path.startswith("/image/"):
-            # Point 21: Prohibit directory traversal attacks
-            rel_path = urllib.parse.unquote(path[len("/image/"):])
-            full_path = os.path.abspath(os.path.join(DATA_ROOT, rel_path))
-            data_root_abs = os.path.abspath(DATA_ROOT)
-            if not full_path.startswith(data_root_abs + os.sep) and full_path != data_root_abs:
-                self.send_error(403, "Access Denied: Path Traversal Prohibited")
-                return
-            if not os.path.exists(full_path):
-                self.send_error(404, "Image Not Found")
+            root = os.path.realpath(ENGINE["ctx"].data_root)
+            full_path = os.path.realpath(os.path.join(root, urllib.parse.unquote(path[len("/image/"):])))
+            if os.path.commonpath([full_path, root]) != root:
+                self._serve_error(403, "Access denied")
                 return
             self._serve_image(full_path)
         else:
-            self.send_error(404, "Not Found")
+            self._serve_error(404, "Not found")
 
     def do_POST(self):
-        parsed = urllib.parse.urlparse(self.path)
-        if parsed.path == "/api/simulate":
-            content_length = int(self.headers.get("Content-Length", 0))
-            body = self.rfile.read(content_length)
-            req = json.loads(body.decode("utf-8"))
-            self._handle_simulate(req)
-        else:
-            self.send_error(404, "Not Found")
+        if urllib.parse.urlparse(self.path).path != "/api/simulate":
+            self._serve_error(404, "Not found")
+            return
+        if not self.headers.get("Content-Type", "").lower().startswith("application/json"):
+            self._serve_error(415, "Content-Type must be application/json")
+            return
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+        except ValueError:
+            length = -1
+        if not 0 < length <= MAX_BODY_BYTES:
+            self._serve_error(413 if length > MAX_BODY_BYTES else 400, "Invalid request body size")
+            return
+        frame_counts = [len(r["frames"]) for r in ENGINE["dataset"].scene_frame_records]
+        try:
+            scene_idx, horizon, start_frame = parse_simulate_request(self.rfile.read(length), frame_counts)
+            self._serve_json(self._simulate(scene_idx, horizon, start_frame))
+        except RequestError as exc:
+            self._serve_error(400, str(exc))
+        except Exception as exc:
+            self._serve_error(500, f"Simulation failed: {exc}")
 
     # -----------------------------------------------------------------------
     # Endpoints logic
     # -----------------------------------------------------------------------
+    def _serve_status(self):
+        ctx, cfg = ENGINE["ctx"], ENGINE["cfg"]
+        latency = ENGINE["latency_ms"]
+        self._serve_json({
+            "status": "ONLINE",
+            "device": str(DEVICE),
+            "model": f"V-JEPA 2.1 ViT-B (frozen) + LatentPredictor ({cfg.num_layers} layers, {cfg.num_heads} heads, "
+                     f"{cfg.pooling} pooling, context {cfg.context_len})",
+            "dataset": f"nuScenes {ctx.cache['version']} [{len(ENGINE['dataset'].scene_frame_records)} scenes]",
+            "checkpoint_epoch": ENGINE["epoch"],
+            "val_r2": ENGINE["val_r2"],
+            "val_centered_rho": ENGINE["val_rho"],
+            "predictor_latency_ms": latency,
+            "fps": round(1000.0 / latency, 1) if latency > 0 else None,
+            "memory_gb": device_memory_gb(),
+            "dt": ctx.dt,
+            "frame_hz": round(1.0 / ctx.dt, 2) if ctx.dt > 0 else None,
+            "step_seconds": round(ctx.lookahead_s, 3),
+            "max_horizon": MAX_HORIZON,
+        })
 
     def _serve_scenes(self):
+        dataset = ENGINE["dataset"]
         scenes_info = []
-        split_info = get_mini_splits(DATASET.nusc)
-        test_names = set(split_info["test"])
-        val_names = set(split_info["inner_val"])
-
-        for i, s in enumerate(DATASET.nusc.scene):
-            log = DATASET.nusc.get("log", s["log_token"])
-            location = log.get("location", "Unknown Location")
-            clean_loc = location.replace("-", " ").title()
-            if s["name"] in test_names:
-                split_name = "Held-Out Test"
-            elif s["name"] in val_names:
-                split_name = "Inner-Val"
-            else:
-                split_name = "Train"
-
+        for i, (scene, rec) in enumerate(zip(dataset.scenes, dataset.scene_frame_records)):
+            log = dataset.nusc.get("log", scene["log_token"])
+            location = log.get("location", "Unknown Location").replace("-", " ").title()
             scenes_info.append({
                 "id": i,
-                "name": s["name"],
-                "title": f"{s['name']}: {clean_loc}",
-                "description": s["description"],
-                "location": clean_loc,
-                "split": split_name,
-                "samples": s["nbr_samples"],
+                "name": scene["name"],
+                "title": f"{scene['name']}: {location}",
+                "description": scene["description"],
+                "location": location,
+                "split": ENGINE["scene_split"].get(scene["name"], "Unassigned"),
+                "frames": len(rec["frames"]),
             })
         self._serve_json(scenes_info)
 
     def _serve_scene_detail(self, scene_idx: int):
-        if scene_idx < 0 or scene_idx >= len(DATASET.scene_frame_paths):
-            self.send_error(400, "Invalid scene index")
-            return
-
-        frame_paths = DATASET.scene_frame_paths[scene_idx]
-        rel_paths = [os.path.relpath(p, DATA_ROOT) for p in frame_paths]
+        rec = ENGINE["dataset"].scene_frame_records[scene_idx]
+        root = ENGINE["ctx"].data_root
+        t0 = rec["frames"][0]["timestamp"] if rec["frames"] else 0.0
         self._serve_json({
             "scene_idx": scene_idx,
-            "total_frames": len(frame_paths),
-            "frames": rel_paths,
+            "total_frames": len(rec["frames"]),
+            "frames": [os.path.relpath(f["path"], root) for f in rec["frames"]],
+            "timestamps": [round(f["timestamp"] - t0, 3) for f in rec["frames"]],
         })
 
-    def _handle_simulate(self, req: dict):
-        # Default to official test scene (scene-0103, index 1)
-        scene_idx = req.get("scene_idx", 1)
-        horizon = req.get("horizon", 1)      # 1 to 4 steps
-        start_frame = req.get("start_frame", 0)
+    @torch.no_grad()
+    def _simulate(self, scene_idx: int, horizon: int, start_frame: int) -> dict:
+        ctx, cfg, dataset, encoder = ENGINE["ctx"], ENGINE["cfg"], ENGINE["dataset"], ENGINE["encoder"]
+        frame_paths = [f["path"] for f in dataset.scene_frame_records[scene_idx]["frames"]]
+        clip_len, K = dataset.clip_len, cfg.context_len
 
-        frame_paths = DATASET.scene_frame_paths[scene_idx]
-        clip_len = DATASET.clip_len  # 8
+        # Needs K context clips before start_frame's clip and `horizon` clips after it
+        first = (K - 1) * clip_len
+        start_frame = min(max(start_frame, first), len(frame_paths) - clip_len * (horizon + 1))
+        if start_frame < first:
+            raise RequestError("Scene is too short for this horizon and context length")
 
-        if start_frame + clip_len * (horizon + 1) > len(frame_paths):
-            start_frame = max(0, len(frame_paths) - clip_len * (horizon + 1))
+        def encode(start: int) -> torch.Tensor:
+            clip = dataset._load_clip(frame_paths[start:start + clip_len]).unsqueeze(0).to(DEVICE)
+            return encoder(clip, pooling=cfg.pooling, grid=cfg.grid)
 
-        # 1. Image Load & Preprocess
-        t_io_start = time.time()
-        past_paths = frame_paths[start_frame : start_frame + clip_len]
-        past_tensor = DATASET._load_clip(past_paths).unsqueeze(0).to(DEVICE)
-        io_ms = (time.time() - t_io_start) * 1000
+        t_io = time.perf_counter()
+        device_sync()
+        t_enc = time.perf_counter()
+        window = [encode(start_frame - (K - 1 - k) * clip_len) for k in range(K)]
+        device_sync()
+        enc_ms = (time.perf_counter() - t_enc) * 1000
+        z_anchor = window[-1]
 
-        # 2. V-JEPA Visual Encoder Pass
-        with torch.no_grad():
+        preds, truths, cosines, pred_times = [], [], [], []
+        for step in range(1, horizon + 1):
+            x = torch.stack(window, dim=1) if K > 1 else window[-1]
             device_sync()
-            t_enc_start = time.time()
-            z_past = MODEL.encoder(past_tensor)  # [1, 768]
+            t_pred = time.perf_counter()
+            z_pred = ctx.model(x)
             device_sync()
-            enc_ms = (time.time() - t_enc_start) * 1000
+            pred_times.append((time.perf_counter() - t_pred) * 1000)
+            z_true = encode(start_frame + clip_len * step)
+            preds.append(to_vector(z_pred).cpu())
+            truths.append(to_vector(z_true).cpu())
+            cosines.append(round(F.cosine_similarity(preds[-1], truths[-1], dim=1).item(), 4))
+            window = window[1:] + [z_pred]
+        total_ms = (time.perf_counter() - t_io) * 1000
 
-            # 3. Autoregressive Latent Predictor Rollout
-            z_curr = z_past
-            predicted_latents = []
-            ground_truth_latents = []
-            cosines = []
-            pred_times = []
+        pred_tensor, true_tensor = torch.cat(preds), torch.cat(truths)
+        mu = ctx.mu_train.cpu()
+        pca = ENGINE["pca"]
+        p_anchor = pca.transform(to_vector(z_anchor).cpu().numpy())[0].tolist()
+        gt_path = [p_anchor] + pca.transform(true_tensor.numpy()).tolist()
+        pred_path = [p_anchor] + pca.transform(pred_tensor.numpy()).tolist()
 
-            for step in range(1, horizon + 1):
-                device_sync()
-                t_pred_start = time.time()
-                z_pred = MODEL.predictor(z_curr)
-                device_sync()
-                pred_times.append((time.time() - t_pred_start) * 1000)
-                predicted_latents.append(z_pred.cpu())
-
-                tgt_start = start_frame + clip_len * step
-                tgt_paths = frame_paths[tgt_start : tgt_start + clip_len]
-                tgt_tensor = DATASET._load_clip(tgt_paths).unsqueeze(0).to(DEVICE)
-                z_true = MODEL.encoder(tgt_tensor)
-                ground_truth_latents.append(z_true.cpu())
-
-                cos = F.cosine_similarity(z_pred, z_true, dim=1).item()
-                cosines.append(round(cos, 4))
-                z_curr = z_pred
-
-        pred_latency_ms = round(float(np.mean(pred_times)), 2)
-        total_pipeline_ms = round(io_ms + enc_ms + sum(pred_times), 2)
-
-        # Compute Centered ρ and R²
-        pred_tensor = torch.cat(predicted_latents, dim=0)
-        true_tensor = torch.cat(ground_truth_latents, dim=0)
-        mu_cpu = MU_TRAIN.cpu() if MU_TRAIN is not None else None
-
-        centered_rho = centered_cosine_similarity(pred_tensor, true_tensor, mu=mu_cpu) if mu_cpu is not None else 0.0
-        r2 = r2_score_latent(pred_tensor, true_tensor, mu=mu_cpu) if mu_cpu is not None else 0.0
-
-        # Project trajectories to 2D using global PCA
-        z_past_np = z_past.cpu().numpy()
-        pred_stack = pred_tensor.numpy()
-        true_stack = true_tensor.numpy()
-
-        p_past_2d = PCA_MODEL.transform(z_past_np)[0].tolist()
-        p_pred_2d = PCA_MODEL.transform(pred_stack).tolist()
-        p_true_2d = PCA_MODEL.transform(true_stack).tolist()
-
-        gt_path = [p_past_2d] + p_true_2d
-        pred_path = [p_past_2d] + p_pred_2d
-
-        lookahead_seconds = round(horizon * (CLIP_LEN * DT), 2)
-
-        self._serve_json({
+        root = ctx.data_root
+        quote = lambda p: f"/image/{urllib.parse.quote(os.path.relpath(p, root))}"  # noqa: E731
+        return {
             "scene_idx": scene_idx,
             "start_frame": start_frame,
             "horizon_steps": horizon,
-            "seconds_ahead": lookahead_seconds,
-            "predictor_latency_ms": pred_latency_ms,
+            "step_seconds": round(ctx.lookahead_s, 3),
+            "seconds_ahead": round(horizon * ctx.lookahead_s, 2),
+            "predictor_latency_ms": round(float(np.mean(pred_times)), 2),
             "encoder_latency_ms": round(enc_ms, 2),
-            "disk_io_ms": round(io_ms, 2),
-            "latency_ms": pred_latency_ms,
-            "total_pipeline_ms": total_pipeline_ms,
+            "total_pipeline_ms": round(total_ms, 2),
             "cosines": cosines,
             "avg_cosine": round(float(np.mean(cosines)), 4),
-            "centered_rho": round(float(centered_rho), 4),
-            "r2_score": round(float(r2), 4),
-            "effective_rank": round(float(effective_rank(pred_tensor)), 2) if len(pred_tensor) > 1 else 45.0,
+            "centered_rho": round(centered_cosine_similarity(pred_tensor, true_tensor, mu=mu), 4),
+            "r2_score": round(r2_score_latent(pred_tensor, true_tensor, mu=mu), 4) if horizon > 1 else None,
+            "effective_rank": round(effective_rank(pred_tensor), 2) if horizon > 1 else None,
             "pca_gt_path": gt_path,
             "pca_pred_path": pred_path,
-            "past_frame_urls": [f"/image/{urllib.parse.quote(os.path.relpath(p, DATA_ROOT))}" for p in past_paths],
-            "future_frame_urls": [f"/image/{urllib.parse.quote(os.path.relpath(p, DATA_ROOT))}" for p in frame_paths[start_frame + clip_len : start_frame + clip_len * (horizon + 1)]],
-        })
+            "past_frame_urls": [quote(p) for p in frame_paths[start_frame:start_frame + clip_len]],
+            "future_frame_urls": [quote(p) for p in
+                                  frame_paths[start_frame + clip_len:start_frame + clip_len * (horizon + 1)]],
+        }
 
     # -----------------------------------------------------------------------
     # Low-level helpers
     # -----------------------------------------------------------------------
-
-    def _serve_json(self, data):
+    def _serve_json(self, data, status: int = 200):
         body = json.dumps(data).encode("utf-8")
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("Content-Type", "application/json")
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
+    def _serve_error(self, status: int, message: str):
+        self._serve_json({"error": message}, status=status)
+
     def _serve_image(self, full_path: str):
-        if not os.path.exists(full_path):
-            self.send_error(404, "Image not found")
+        if not os.path.isfile(full_path):
+            self._serve_error(404, "Image not found")
             return
         try:
             with open(full_path, "rb") as f:
                 img_data = f.read()
-            self.send_response(200)
-            self.send_header("Content-Type", "image/jpeg")
-            self.send_header("Cache-Control", "public, max-age=3600")
-            self.send_header("Content-Length", str(len(img_data)))
-            self.end_headers()
-            self.wfile.write(img_data)
-        except Exception as e:
-            self.send_error(500, str(e))
+        except OSError:
+            self._serve_error(500, "Could not read image")
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "image/jpeg")
+        self.send_header("Cache-Control", "public, max-age=3600")
+        self.send_header("Content-Length", str(len(img_data)))
+        self.end_headers()
+        self.wfile.write(img_data)
 
     def _serve_html(self):
         html = HTML_PAGE.encode("utf-8")
@@ -420,7 +412,7 @@ HTML_PAGE = """<!DOCTYPE html>
       <span class="text-xs px-2.5 py-1 rounded-full bg-cyan-950/80 text-cyan-300 border border-cyan-800/60 font-semibold tracking-wide uppercase">
         V-JEPA 2 World Model // Level 1 Baseline
       </span>
-      <span class="text-xs px-2 py-0.5 rounded bg-slate-800 text-slate-400 mono">nuScenes Mini [10 Scenes]</span>
+      <span class="text-xs px-2 py-0.5 rounded bg-slate-800 text-slate-400 mono" id="dataset-label">--</span>
     </div>
 
     <!-- Telemetry Pills -->
@@ -439,7 +431,7 @@ HTML_PAGE = """<!DOCTYPE html>
       </div>
       <div class="bg-emerald-950/60 border border-emerald-800/60 text-emerald-300 px-3 py-1.5 rounded-lg flex items-center gap-1.5">
         <span class="h-2 w-2 rounded-full bg-emerald-400"></span>
-        <span id="top-device">MPS ACCELERATED</span>
+        <span id="top-device">--</span>
       </div>
     </div>
   </header>
@@ -458,7 +450,7 @@ HTML_PAGE = """<!DOCTYPE html>
             Driving Scene Selector
           </h2>
           <span id="scene-badge" class="text-[11px] px-2 py-0.5 rounded-full bg-emerald-950 text-emerald-400 border border-emerald-800 font-semibold uppercase">
-            Held-Out Val
+            --
           </span>
         </div>
         <select id="scene-select" class="w-full bg-slate-950 border border-slate-800 text-slate-200 text-sm rounded-xl px-3.5 py-2.5 focus:outline-none focus:border-cyan-500 font-medium">
@@ -484,7 +476,7 @@ HTML_PAGE = """<!DOCTYPE html>
             TIMESTAMP: <span id="frame-timestamp" class="text-cyan-400">0.00s</span>
           </div>
           <div class="absolute top-3 right-3 bg-slate-950/80 backdrop-blur-md px-2.5 py-1 rounded text-[11px] mono text-slate-400 border border-slate-800">
-            384×384 // 2Hz Standard
+<span id="frame-rate-label">384×384</span>
           </div>
         </div>
 
@@ -499,7 +491,7 @@ HTML_PAGE = """<!DOCTYPE html>
           <div class="flex justify-between text-[11px] text-slate-500 mono px-1">
             <span>PAST BUFFER [8 Frames]</span>
             <span class="text-cyan-400 font-semibold">T_NOW</span>
-            <span>FUTURE HORIZON [8-16 Frames]</span>
+            <span>FUTURE HORIZON [1-4 clips]</span>
           </div>
         </div>
       </div>
@@ -514,13 +506,13 @@ HTML_PAGE = """<!DOCTYPE html>
         <div class="flex items-center gap-4">
           <div class="flex flex-col">
             <span class="text-xs uppercase text-slate-400 font-semibold mono">Prediction Horizon</span>
-            <span class="text-sm font-bold text-white mt-0.5" id="horizon-label">1 Step (4.0s into future)</span>
+            <span class="text-sm font-bold text-white mt-0.5" id="horizon-label">1 Step</span>
           </div>
           <div class="flex gap-1.5 bg-slate-950 p-1 rounded-xl border border-slate-800">
-            <button class="horizon-btn px-3 py-1.5 rounded-lg text-xs font-semibold mono bg-cyan-500 text-black transition" data-step="1">t+1 (4s)</button>
-            <button class="horizon-btn px-3 py-1.5 rounded-lg text-xs font-semibold mono text-slate-400 hover:text-white transition" data-step="2">t+2 (8s)</button>
-            <button class="horizon-btn px-3 py-1.5 rounded-lg text-xs font-semibold mono text-slate-400 hover:text-white transition" data-step="3">t+3 (12s)</button>
-            <button class="horizon-btn px-3 py-1.5 rounded-lg text-xs font-semibold mono text-slate-400 hover:text-white transition" data-step="4">t+4 (16s)</button>
+            <button class="horizon-btn px-3 py-1.5 rounded-lg text-xs font-semibold mono bg-cyan-500 text-black transition" data-step="1">t+1</button>
+            <button class="horizon-btn px-3 py-1.5 rounded-lg text-xs font-semibold mono text-slate-400 hover:text-white transition" data-step="2">t+2</button>
+            <button class="horizon-btn px-3 py-1.5 rounded-lg text-xs font-semibold mono text-slate-400 hover:text-white transition" data-step="3">t+3</button>
+            <button class="horizon-btn px-3 py-1.5 rounded-lg text-xs font-semibold mono text-slate-400 hover:text-white transition" data-step="4">t+4</button>
           </div>
         </div>
 
@@ -573,10 +565,9 @@ HTML_PAGE = """<!DOCTYPE html>
           </div>
 
           <div class="bg-slate-950 border border-slate-800/80 p-3.5 rounded-xl">
-            <span class="text-[11px] uppercase tracking-wider text-slate-400 mono">Scientific Status</span>
-            <div class="text-xs font-bold text-emerald-400 uppercase mono mt-2.5 flex items-center gap-1.5" id="metric-status">
-              <span class="h-2 w-2 rounded-full bg-emerald-400"></span> 4/4 Tests Pass
-            </div>
+            <span class="text-[11px] uppercase tracking-wider text-slate-400 mono">Rollout R² (vs train mean)</span>
+            <div class="text-xl font-bold text-emerald-400 mono mt-1" id="metric-r2">--</div>
+            <span class="text-[10px] text-slate-500" id="metric-seconds">--</span>
           </div>
         </div>
 
@@ -588,28 +579,48 @@ HTML_PAGE = """<!DOCTYPE html>
 
   <script>
     let currentScenes = [];
-    let currentSceneIdx = 1; // Default: official held-out test scene (scene-0103)
+    let currentSceneIdx = 0;
     let currentFrames = [];
+    let currentTimestamps = [];
     let currentFrameIdx = 0;
     let isPlaying = false;
     let playTimer = null;
     let selectedHorizon = 1;
+    let stepSeconds = null;
+    let frameIntervalMs = 100;
+
+    const fmt = (v, digits) => (v === null || v === undefined) ? 'n/a' : Number(v).toFixed(digits);
+
+    function horizonText(k) {
+      return stepSeconds === null ? `${k} step${k > 1 ? 's' : ''}` : `${k} step${k > 1 ? 's' : ''} (${(k * stepSeconds).toFixed(2)}s ahead)`;
+    }
 
     // Load initial scenes and live status
     async function init() {
       try {
         const sRes = await fetch('/api/status');
         const sData = await sRes.json();
-        document.getElementById('top-val-cos').textContent = `${sData.val_centered_rho} (ρ)`;
-        document.getElementById('top-val-r2').textContent = `+${sData.val_r2.toFixed(3)}`;
-        document.getElementById('top-latency').textContent = `${sData.predictor_latency_ms} ms`;
-        document.getElementById('top-device').textContent = `${sData.device.toUpperCase()} ACCELERATED`;
+        document.getElementById('top-val-cos').textContent = `${fmt(sData.val_centered_rho, 4)} (ρ)`;
+        document.getElementById('top-val-r2').textContent = fmt(sData.val_r2, 3);
+        document.getElementById('top-latency').textContent = `${fmt(sData.predictor_latency_ms, 2)} ms`;
+        document.getElementById('top-device').textContent = sData.device.toUpperCase();
+        document.getElementById('dataset-label').textContent = sData.dataset;
+        stepSeconds = sData.step_seconds;
+        if (sData.dt) frameIntervalMs = Math.max(20, Math.round(sData.dt * 1000));
+        if (sData.frame_hz) document.getElementById('frame-rate-label').textContent = `384×384 // ${sData.frame_hz.toFixed(1)} Hz`;
+        document.querySelectorAll('.horizon-btn').forEach(btn => {
+          const k = parseInt(btn.dataset.step);
+          btn.textContent = stepSeconds === null ? `t+${k}` : `t+${k} (${(k * stepSeconds).toFixed(2)}s)`;
+        });
+        document.getElementById('horizon-label').textContent = horizonText(selectedHorizon);
       } catch (e) {
         console.error("Status fetch failed", e);
       }
 
       const res = await fetch('/api/scenes');
       currentScenes = await res.json();
+      const firstVal = currentScenes.find(s => s.split === 'Inner-Val');
+      currentSceneIdx = firstVal ? firstVal.id : 0;
 
       const select = document.getElementById('scene-select');
       select.innerHTML = '';
@@ -632,7 +643,7 @@ HTML_PAGE = """<!DOCTYPE html>
           });
           btn.className = 'horizon-btn px-3 py-1.5 rounded-lg text-xs font-semibold mono bg-cyan-500 text-black transition';
           selectedHorizon = parseInt(btn.dataset.step);
-          document.getElementById('horizon-label').textContent = `${selectedHorizon} Step (${selectedHorizon * 4}.0s into future)`;
+          document.getElementById('horizon-label').textContent = horizonText(selectedHorizon);
         });
       });
 
@@ -643,21 +654,24 @@ HTML_PAGE = """<!DOCTYPE html>
 
     async function loadScene(idx) {
       currentSceneIdx = idx;
-      const s = currentScenes[idx];
-      document.getElementById('scene-desc').textContent = `${s.description} — ${s.samples} sample frames recorded at 2 Hz.`;
-      
+      const s = currentScenes.find(sc => sc.id === idx);
+      if (!s) return;
+      document.getElementById('scene-desc').textContent = `${s.description} — ${s.frames} camera frames.`;
+
       const badge = document.getElementById('scene-badge');
-      if (s.split === 'Held-Out Val') {
-        badge.className = 'text-[11px] px-2 py-0.5 rounded-full bg-rose-950 text-rose-400 border border-rose-800 font-semibold uppercase';
-        badge.textContent = 'Held-Out Unseen Road';
-      } else {
-        badge.className = 'text-[11px] px-2 py-0.5 rounded-full bg-emerald-950 text-emerald-400 border border-emerald-800 font-semibold uppercase';
-        badge.textContent = 'Training Split';
-      }
+      const badgeStyles = {
+        'Held-Out Test': ['bg-rose-950 text-rose-400 border-rose-800', 'Held-Out Test Scene'],
+        'Inner-Val': ['bg-amber-950 text-amber-400 border-amber-800', 'Inner-Validation Scene'],
+        'Train': ['bg-emerald-950 text-emerald-400 border-emerald-800', 'Training Scene'],
+      };
+      const [cls, label] = badgeStyles[s.split] || ['bg-slate-900 text-slate-400 border-slate-700', s.split];
+      badge.className = `text-[11px] px-2 py-0.5 rounded-full border font-semibold uppercase ${cls}`;
+      badge.textContent = label;
 
       const res = await fetch(`/api/scene/${idx}`);
       const data = await res.json();
       currentFrames = data.frames;
+      currentTimestamps = data.timestamps;
 
       const slider = document.getElementById('frame-slider');
       slider.max = currentFrames.length - 1;
@@ -671,7 +685,7 @@ HTML_PAGE = """<!DOCTYPE html>
       document.getElementById('frame-slider').value = idx;
       document.getElementById('camera-frame').src = `/image/${encodeURIComponent(currentFrames[idx])}`;
       document.getElementById('frame-counter').textContent = `Frame: ${idx + 1} / ${currentFrames.length}`;
-      document.getElementById('frame-timestamp').textContent = `${(idx * 0.5).toFixed(2)}s`;
+      document.getElementById('frame-timestamp').textContent = `${currentTimestamps[idx].toFixed(2)}s`;
     }
 
     function togglePlay() {
@@ -682,7 +696,7 @@ HTML_PAGE = """<!DOCTYPE html>
         playTimer = setInterval(() => {
           let next = (currentFrameIdx + 1) % currentFrames.length;
           showFrame(next);
-        }, 500);
+        }, frameIntervalMs);
       } else {
         btn.innerHTML = '<svg class="w-4 h-4" fill="currentColor" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>';
         clearInterval(playTimer);
@@ -706,13 +720,22 @@ HTML_PAGE = """<!DOCTYPE html>
           })
         });
         const data = await res.json();
+        const overlay = document.getElementById('canvas-overlay');
+        if (!res.ok) {
+          overlay.classList.remove('hidden');
+          overlay.textContent = `Simulation error: ${data.error || res.status}`;
+          return;
+        }
 
         // Update UI
-        document.getElementById('canvas-overlay').classList.add('hidden');
-        document.getElementById('metric-cosine').textContent = `${(data.avg_cosine * 100).toFixed(1)}% (ρ=${data.centered_rho.toFixed(2)})`;
-        document.getElementById('metric-rank').textContent = `${data.effective_rank} dims`;
-        document.getElementById('metric-latency').textContent = `${data.predictor_latency_ms} ms`;
-        document.getElementById('top-latency').textContent = `${data.predictor_latency_ms} ms`;
+        overlay.classList.add('hidden');
+        document.getElementById('metric-cosine').textContent = `${(data.avg_cosine * 100).toFixed(1)}% (ρ=${fmt(data.centered_rho, 2)})`;
+        document.getElementById('metric-rank').textContent = data.effective_rank === null ? 'n/a (1 step)' : `${data.effective_rank} dims`;
+        document.getElementById('metric-latency').textContent = `${fmt(data.predictor_latency_ms, 2)} ms`;
+        document.getElementById('metric-r2').textContent = data.r2_score === null ? 'n/a (1 step)' : fmt(data.r2_score, 3);
+        document.getElementById('metric-seconds').textContent = `${data.seconds_ahead}s ahead (${data.horizon_steps} × ${data.step_seconds}s)`;
+        document.getElementById('top-latency').textContent = `${fmt(data.predictor_latency_ms, 2)} ms`;
+        if (data.start_frame !== currentFrameIdx) showFrame(data.start_frame);
 
         drawPCA(data.pca_gt_path, data.pca_pred_path);
       } catch (err) {
@@ -826,23 +849,24 @@ HTML_PAGE = """<!DOCTYPE html>
 
 
 def main():
-    import argparse
-    parser = argparse.ArgumentParser(description="LatentDrive Mission Control Server")
+    parser = argparse.ArgumentParser(description="LatentDrive inspection cockpit")
     parser.add_argument("--port", type=int, default=8050, help="Web server port (default: 8050)")
+    parser.add_argument("--ckpt_path", type=str, default=None, help="Defaults to the seed-7 run")
+    parser.add_argument("--cache_path", type=str, default=None, help="Defaults to the checkpoint's cache")
+    parser.add_argument("--data_root", type=str, default=None, help="Overrides the cache's nuScenes root")
     args = parser.parse_args()
 
-    init_engine()
+    init_engine(args.ckpt_path, args.cache_path, args.data_root)
 
-    # Security: Bind strictly to loopback interface 127.0.0.1
-    server_address = ("127.0.0.1", args.port)
-    httpd = HTTPServer(server_address, LatentCockpitHandler)
-    print("\n" + "="*65)
-    print("  🚀 LATENTDRIVE MISSION CONTROL COCKPIT IS LIVE!")
-    print("="*65)
-    print(f"  Access URL : http://localhost:{args.port}")
-    print("  Engine     : V-JEPA 2 ViT-Base (Frozen) + 3-Layer Predictor")
-    print("  Device     : Apple Silicon MPS Accelerated")
-    print("="*65 + "\n")
+    # Loopback only: the cockpit is not meant to be reachable from other machines
+    httpd = HTTPServer(("127.0.0.1", args.port), LatentCockpitHandler)
+    print("\n" + "=" * 65)
+    print("  LatentDrive cockpit is live")
+    print("=" * 65)
+    print(f"  Access URL : http://127.0.0.1:{args.port}")
+    print(f"  Engine     : {ENGINE['cfg']}")
+    print(f"  Device     : {DEVICE}")
+    print("=" * 65 + "\n")
 
     try:
         httpd.serve_forever()

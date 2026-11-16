@@ -1,154 +1,120 @@
 """
-benchmark_baselines.py — Formal Baseline Evaluation Suite for LatentDrive
-========================================================================
-Benchmarks the LatentPredictor against standard statistical and physical baselines
-on held-out log-disjoint partitions (Inner-Val and Test):
+benchmark_baselines.py — Baseline Comparison Suite for LatentDrive
+==================================================================
+Compares the LatentPredictor against simple baselines on one held-out,
+log-disjoint split (inner-val by default; `--split test` must be explicit):
 
-  1. Predict-the-Mean (Stationary Centroid):
-     z_pred = mu_train (predicts dataset mean vector computed strictly from train set)
+  1. Predict-the-mean : z_pred = μ_train (training-set centroid)
+  2. Copy-the-past    : z_pred = z_past (assumes nothing changes)
+  3. Ridge Δz         : z_pred = z_past + Ridge(z_past), a linear model of the
+                        change, fit on training scenes with alpha chosen by
+                        GroupKFold over training scenes
+  4. LatentPredictor  : z_pred = predictor(context), rebuilt from its checkpoint
 
-  2. Copy-the-Past (Static Ego-Vehicle):
-     z_pred = z_past (assumes zero scene displacement)
-
-  3. LatentPredictor (Learned World Model):
-     z_pred = P(z_past) = z_past + delta(z_past)
-
-Metrics Evaluated:
-  - Raw Cosine Similarity
-  - Centered Cosine Similarity (Pearson Correlation rho)
-  - R^2 Variance Explained (overall & per-dimension)
-  - Normalized Relative L2 Error
-  - Effective Representation Rank
+All methods are scored on the same pairs (non-overlapping by default).
+R² is measured relative to the training-set centroid, so predict-the-mean
+scores exactly 0 by construction.
 
 Usage:
-  cd /Users/anmoljoshi/Desktop/btp/latentdrive
-  MPLCONFIGDIR=/tmp/mpl .venv/bin/python benchmark_baselines.py
+  python benchmark_baselines.py
+  python benchmark_baselines.py --split test
 """
 
+import argparse
 import os
 import sys
+
+import numpy as np
 import torch
-import torch.nn as nn
-from nuscenes.nuscenes import NuScenes
 
 _PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _PROJECT_ROOT)
 
+from src.common import get_device, set_seed
+from src.evaluation import add_eval_args, load_eval_context, predict, split_summary, warn_if_test
 from src.metrics import (
-    cosine_similarity,
     centered_cosine_similarity,
-    r2_score_latent,
-    normalized_l2_error,
+    cosine_similarity,
     effective_rank,
+    normalized_l2_error,
+    r2_score_latent,
 )
-from src.model import LatentPredictor
-from src.splits import get_mini_splits, get_trainval_splits
-from src.common import validate_cache, get_device, set_seed
+from src.model import to_vector
+
+RIDGE_ALPHAS = (1.0, 10.0, 100.0, 1000.0, 10000.0)
 
 
-def evaluate_split(name: str, z_past: torch.Tensor, z_future: torch.Tensor, mu_train: torch.Tensor, predictor: LatentPredictor | None, device: torch.device):
-    # Baseline 1: Copy-the-Past
-    b1_raw  = cosine_similarity(z_past, z_future)
-    b1_cent = centered_cosine_similarity(z_past, z_future, mu=mu_train)
-    b1_r2   = r2_score_latent(z_past, z_future, mu=mu_train)
-    b1_nle  = normalized_l2_error(z_past, z_future)
-    b1_rank = effective_rank(z_past)
+def fit_ridge_delta(z_past: np.ndarray, z_future: np.ndarray, groups: list[str]):
+    """Ridge regression of Δz = z_future − z_past on z_past, alpha chosen by GroupKFold over scenes."""
+    from sklearn.linear_model import Ridge
+    from sklearn.model_selection import GroupKFold
 
-    # Baseline 2: Predict-the-Mean
-    b2_pred = mu_train.expand_as(z_future)
-    b2_raw  = cosine_similarity(b2_pred, z_future)
-    b2_cent = centered_cosine_similarity(b2_pred, z_future, mu=mu_train)
-    b2_r2   = r2_score_latent(b2_pred, z_future, mu=mu_train)
-    b2_nle  = normalized_l2_error(b2_pred, z_future)
-    b2_rank = effective_rank(b2_pred)
-
-    m_raw, m_cent, m_r2, m_nle, m_rank = None, None, None, None, None
-    if predictor is not None:
-        with torch.no_grad():
-            z_pred = predictor(z_past.to(device)).cpu()
-        m_raw  = cosine_similarity(z_pred, z_future)
-        m_cent = centered_cosine_similarity(z_pred, z_future, mu=mu_train)
-        m_r2   = r2_score_latent(z_pred, z_future, mu=mu_train)
-        m_nle  = normalized_l2_error(z_pred, z_future)
-        m_rank = effective_rank(z_pred)
-
-    print(f"\n[{name} Partition — N = {len(z_past)} pairs]")
-    print(f"{'Method':<32} | {'Raw Cos':<8} | {'Centered ρ':<11} | {'R² Score':<10} | {'Rel L2':<8} | {'Rank':<6}")
-    print("-" * 88)
-    print(f"{'1. Predict-the-Mean (Centroid)':<32} | {b2_raw:<8.4f} | {b2_cent:<11.4f} | {b2_r2:<10.4f} | {b2_nle:<8.4f} | {b2_rank:<6.1f}")
-    print(f"{'2. Copy-the-Past (Static car)':<32} | {b1_raw:<8.4f} | {b1_cent:<11.4f} | {b1_r2:<10.4f} | {b1_nle:<8.4f} | {b1_rank:<6.1f}")
-    if m_raw is not None:
-        print(f"{'3. LatentPredictor (Ours)':<32} | {m_raw:<8.4f} | {m_cent:<11.4f} | {m_r2:<10.4f} | {m_nle:<8.4f} | {m_rank:<6.1f}")
-    print("-" * 88)
+    delta = z_future - z_past
+    scene_ids = np.array([sorted(set(groups)).index(g) for g in groups])
+    n_splits = min(5, len(set(groups)))
+    best_alpha, best_score = RIDGE_ALPHAS[0], -np.inf
+    if n_splits >= 2:
+        for alpha in RIDGE_ALPHAS:
+            scores = []
+            for tr, va in GroupKFold(n_splits=n_splits).split(z_past, delta, scene_ids):
+                model = Ridge(alpha=alpha).fit(z_past[tr], delta[tr])
+                pred = z_past[va] + model.predict(z_past[va])
+                scores.append(-np.mean((pred - z_future[va]) ** 2))
+            if np.mean(scores) > best_score:
+                best_alpha, best_score = alpha, float(np.mean(scores))
+    return Ridge(alpha=best_alpha).fit(z_past, delta), best_alpha
 
 
-def run_baselines_benchmark():
+def report(name, pred, target, mu):
+    print(f"{name:<34} | {cosine_similarity(pred, target):<8.4f} | "
+          f"{centered_cosine_similarity(pred, target, mu=mu):<11.4f} | "
+          f"{r2_score_latent(pred, target, mu=mu):<10.4f} | {normalized_l2_error(pred, target):<8.4f} | "
+          f"{effective_rank(pred):<6.1f}")
+
+
+def main():
+    parser = add_eval_args(argparse.ArgumentParser(description="LatentDrive baseline comparison"))
+    args = parser.parse_args()
     set_seed(7)
     device = get_device()
 
-    cache_path = os.path.join(_PROJECT_ROOT, "data", "latents_pretrained_cache.pt")
-    if not os.path.exists(cache_path):
-        raise FileNotFoundError(f"Latent cache missing at: {cache_path}")
+    ctx = load_eval_context(args.ckpt_path, args.cache_path, args.data_root, device)
+    warn_if_test(args.split, "benchmark_baselines.py")
+    split = ctx.split(args.split, non_overlapping=not args.all_pairs)
+    if len(split) == 0:
+        sys.exit(f"No {args.split} pairs available for this configuration.")
 
-    data = torch.load(cache_path, map_location="cpu")
-    validate_cache(data)
+    mu = ctx.mu_train
+    target = to_vector(split.z_future)
+    copy_pred = to_vector(split.z_past)
 
-    dt = data.get("dt", 0.0843)
-    clip_len = data.get("clip_len", 8)
-    step_lookahead = dt * clip_len
+    tr_past = to_vector(ctx.train.z_past).numpy()
+    tr_future = to_vector(ctx.train.z_future).numpy()
+    ridge, alpha = fit_ridge_delta(tr_past, tr_future, ctx.train.scenes)
+    ridge_pred = copy_pred + torch.from_numpy(ridge.predict(copy_pred.numpy())).float()
 
-    print(f"\n{'='*78}")
-    print(f"  LatentDrive — Baseline Comparison Benchmark")
-    print(f"{'='*78}")
-    print(f"  Cache Source : {os.path.basename(cache_path)}")
-    print(f"  Model ID     : {data.get('model_id')}")
-    print(f"  Sampling dt  : {dt:.4f}s ({step_lookahead:.2f}s lookahead)")
-    print(f"  Device       : {device}")
+    model_pred = to_vector(predict(ctx.model, split, device))
 
-    z_past, z_future = data["z_past"], data["z_future"]
-    scene_names = data["scene_names"]
+    print(f"\n{'='*92}")
+    print("  LatentDrive — Baseline Comparison Benchmark")
+    print(f"{'='*92}")
+    print(f"  Cache      : {ctx.cache_path} (dt={ctx.dt:.4f}s, lookahead={ctx.lookahead_s:.2f}s)")
+    print(f"  Predictor  : {ctx.cfg}")
+    print(f"  Train      : {len(ctx.train)} pairs | Ridge alpha (GroupKFold over train scenes): {alpha:g}")
+    print(f"  {split_summary(ctx, args.split, split)}{'' if args.all_pairs else ' (non-overlapping)'}")
 
-    # Log-disjoint splits
-    nusc = NuScenes(version="v1.0-mini", dataroot=os.path.join(_PROJECT_ROOT, "data", "nuscenes_mini"), verbose=False)
-    split_info = get_mini_splits(nusc)
-
-    train_scenes     = set(split_info["train"])
-    inner_val_scenes = set(split_info["inner_val"])
-    test_scenes      = set(split_info["test"])
-
-    train_mask = torch.tensor([s in train_scenes for s in scene_names], dtype=torch.bool)
-    val_mask   = torch.tensor([s in inner_val_scenes for s in scene_names], dtype=torch.bool)
-    test_mask  = torch.tensor([s in test_scenes for s in scene_names], dtype=torch.bool)
-
-    tr_past, tr_future     = z_past[train_mask], z_future[train_mask]
-    val_past, val_future   = z_past[val_mask], z_future[val_mask]
-    test_past, test_future = z_past[test_mask], z_future[test_mask]
-
-    print(f"  Split counts : Train={len(tr_past)} | Inner-Val={len(val_past)} | Test={len(test_past)}")
-
-    # 1. Compute training centroid STRICTLY on training scenes
-    mu_train = tr_future.float().mean(dim=0, keepdim=True)
-
-    # 2. Load predictor only (P2-8)
-    ckpt_path = os.path.join(_PROJECT_ROOT, "results", "checkpoints", "best_model.pt")
-    predictor = None
-    if os.path.exists(ckpt_path):
-        ckpt = torch.load(ckpt_path, map_location="cpu")
-        predictor = LatentPredictor(embed_dim=768, hidden_dim=512, num_layers=3, num_heads=8).to(device)
-        predictor.load_state_dict(ckpt["predictor"], strict=True)
-        predictor.eval()
-        print(f"  Loaded predictor weights from: {ckpt_path}")
-
-    # Evaluate across partitions
-    evaluate_split("Inner-Val (Unseen Log)", val_past, val_future, mu_train, predictor, device)
-    evaluate_split("Test Set (Untouched Benchmark)", test_past, test_future, mu_train, predictor, device)
-
-    print("\nKey Takeaways:")
-    print("  • Predict-the-Mean yields exactly 0.0 Centered ρ and 0.0 R² by definition of the metric.")
-    print("  • Raw Cosine is artificially elevated (>0.96) across all methods by static background representation.")
-    print("  • Effective Rank measures dimensional participation; healthy representation avoids dimensional collapse.")
-    print(f"{'='*78}\n")
+    print(f"\n{'Method':<34} | {'Raw cos':<8} | {'Centered ρ':<11} | {'R² vs μ_train':<10} | {'Rel L2':<8} | {'Rank':<6}")
+    print("-" * 92)
+    report("1. Predict-the-mean (centroid)", mu.expand_as(target), target, mu)
+    report("2. Copy-the-past", copy_pred, target, mu)
+    report("3. Ridge Δz from z_past", ridge_pred, target, mu)
+    report("4. LatentPredictor", model_pred, target, mu)
+    print("-" * 92)
+    print("  • Predict-the-mean scores 0 centered ρ and 0 R² by construction.")
+    print("  • Raw cosine is inflated (> 0.96) for every method by the component all frames share.")
+    print("  • If the ridge row matches the LatentPredictor, the transformer adds nothing over a linear model.")
+    print(f"{'='*92}\n")
 
 
 if __name__ == "__main__":
-    run_baselines_benchmark()
+    main()

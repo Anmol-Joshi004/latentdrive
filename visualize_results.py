@@ -3,35 +3,36 @@ visualize_results.py — Publication-Quality Figures for LatentDrive
 ===================================================================
 Generates visual figures for scientific evaluation and publication:
 
-  1. results/training_curves.png
-     - 4-panel plot showing Generalization dynamics:
-       (a) Train Prediction Loss vs Unseen Validation Loss
-       (b) Validation Centered Correlation (ρ) & R² Explained Variance
-       (c) Directional Cosine Alignment: Train vs Held-Out Unseen Roads
-       (d) Unseen Validation Effective Rank & Relative L2 Error
+  1. <run_dir>/training_curves.png
+     - 4-panel plot of training vs inner-validation dynamics:
+       (a) Train vs inner-val MSE loss
+       (b) Inner-val centered correlation (ρ) and R² (vs training centroid)
+       (c) Raw cosine alignment: train vs inner-val
+       (d) Inner-val effective rank and relative L2 error
 
-  2. results/latent_distribution.png
-     - Empirical distribution of latent representations and residual displacements Δz.
-     - Per-dimension standard deviation across all 768 dimensions.
+  2. results/latent_distribution_<split>.png
+     - Distribution of predicted residuals Δz and per-dimension std of predictions.
 
-  3. results/latent_pca_trajectory.png
-     - 2D PCA trajectory map tracking autonomous driving latent state progression over time.
+  3. results/latent_pca_trajectory_<split>.png
+     - 2D PCA projection of predicted vs true future latents along one scene.
+
+Latent figures use the inner-val split by default; `--split test` must be explicit.
 
 Usage:
-    cd /Users/anmoljoshi/Desktop/btp/latentdrive
-    MPLCONFIGDIR=/tmp/mpl .venv/bin/python visualize_results.py
+    python visualize_results.py
+    python visualize_results.py --ckpt_path results/runs/seed_8/best_model.pt
 """
 
+import argparse
 import os
 import sys
 import csv
 import warnings
 import numpy as np
+import matplotlib
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from sklearn.decomposition import PCA
-
-import torch
-import torch.nn.functional as F
 
 _PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _PROJECT_ROOT)
@@ -39,8 +40,9 @@ sys.path.insert(0, _PROJECT_ROOT)
 warnings.filterwarnings("ignore", category=FutureWarning, module="timm")
 warnings.filterwarnings("ignore", message="enable_nested_tensor")
 
-from src.model import LatentPredictor
-from src.common import validate_cache, get_device
+from src.common import default_checkpoint, get_device
+from src.evaluation import add_eval_args, ensure_results_dir, load_eval_context, predict, warn_if_test
+from src.model import to_vector
 
 plt.style.use("seaborn-v0_8-whitegrid" if "seaborn-v0_8-whitegrid" in plt.style.available else "default")
 plt.rcParams.update({
@@ -236,43 +238,34 @@ def plot_latent_trajectories(z_pred: np.ndarray, z_future: np.ndarray, output_pa
 
 
 def main():
-    results_dir = os.path.join(_PROJECT_ROOT, "results")
-    csv_path = os.path.join(results_dir, "training_log.csv")
-    curves_out = os.path.join(results_dir, "training_curves.png")
-    dist_out = os.path.join(results_dir, "latent_distribution.png")
-    traj_out = os.path.join(results_dir, "latent_pca_trajectory.png")
-    ckpt_path = os.path.join(results_dir, "checkpoints", "best_model.pt")
-    cache_path = os.path.join(_PROJECT_ROOT, "data", "latents_pretrained_cache.pt")
+    args = add_eval_args(argparse.ArgumentParser(description="LatentDrive figures")).parse_args()
+    ckpt_path = args.ckpt_path or default_checkpoint()
+    run_dir = os.path.dirname(os.path.abspath(ckpt_path))
+    results_dir = ensure_results_dir()
 
     print(f"\n{'='*60}")
-    print("  LatentDrive — Publication Visualizations Generator")
+    print("  LatentDrive — Visualizations")
     print(f"{'='*60}\n")
 
     print("[1/3] Generating train/validation curves...")
-    plot_training_curves(csv_path, curves_out)
+    plot_training_curves(os.path.join(run_dir, "training_log.csv"), os.path.join(run_dir, "training_curves.png"))
 
-    print("\n[2/3] Loading predictor checkpoint & computing latent trajectories...")
+    print(f"\n[2/3] Loading {ckpt_path} and predicting on '{args.split}'...")
     device = get_device()
-    ckpt = torch.load(ckpt_path, map_location="cpu")
-    predictor = LatentPredictor(embed_dim=768, hidden_dim=512, num_layers=3, num_heads=8).to(device)
-    predictor.load_state_dict(ckpt["predictor"], strict=True)
-    predictor.eval()
+    ctx = load_eval_context(ckpt_path, args.cache_path, args.data_root, device)
+    warn_if_test(args.split, "visualize_results.py")
+    split = ctx.split(args.split, non_overlapping=False)
 
-    if os.path.exists(cache_path):
-        cache = torch.load(cache_path, map_location="cpu")
-        validate_cache(cache)
-        z_past = cache["z_past"].to(device)
-        z_future = cache["z_future"].to(device)
+    z_pred = to_vector(predict(ctx.model, split, device)).numpy()
+    z_past = to_vector(split.z_past).numpy()
+    z_future = to_vector(split.z_future).numpy()
+    first_scene = np.array([s == split.scenes[0] for s in split.scenes])
 
-        with torch.no_grad():
-            z_pred = predictor(z_past).cpu().numpy()
-
-        z_past_np = z_past.cpu().numpy()
-        z_future_np = z_future.cpu().numpy()
-
-        print("[3/3] Generating latent distribution & PCA trajectory figures...")
-        plot_latent_distribution(z_pred, z_past_np, dist_out)
-        plot_latent_trajectories(z_pred, z_future_np, traj_out)
+    print("[3/3] Generating latent distribution & PCA trajectory figures...")
+    plot_latent_distribution(z_pred, z_past, os.path.join(results_dir, f"latent_distribution_{args.split}.png"))
+    plot_latent_trajectories(z_pred[first_scene], z_future[first_scene],
+                             os.path.join(results_dir, f"latent_pca_trajectory_{args.split}.png"),
+                             n_steps=min(25, int(first_scene.sum())))
 
     print(f"\n{'='*60}")
     print("  Visualizations complete!")

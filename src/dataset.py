@@ -1,11 +1,13 @@
 """
 dataset.py
 ----------
-NuScenes Mini Dataset Loader for Latent Future Prediction.
+nuScenes (mini or trainval) Dataset Loader for Latent Future Prediction.
 
 Job:
     Takes raw nuScenes CAM_FRONT .jpg frames and returns
     clean (past_frames, future_frames) tensor pairs for V-JEPA training.
+    Also computes per-pair ego displacements and rebuilds the exact dataset a
+    latent cache was extracted from (dataset_from_cache).
 
 Output per sample:
     past:   Tensor [T, 3, 384, 384]  — T past frames
@@ -174,6 +176,7 @@ class NuScenesLatentDataset(Dataset):
                                 "path": img_path,
                                 "timestamp": t_sec,
                                 "is_key_frame": sd["is_key_frame"],
+                                "sd_token": sd["token"],
                             })
                             last_timestamp = t_sec
                     sd = self.nusc.get("sample_data", sd["next"]) if sd["next"] else None
@@ -190,6 +193,7 @@ class NuScenesLatentDataset(Dataset):
                             "path": img_path,
                             "timestamp": t_sec,
                             "is_key_frame": True,
+                            "sd_token": cam_data["token"],
                         })
                     sample_token = sample["next"]
 
@@ -234,7 +238,10 @@ class NuScenesLatentDataset(Dataset):
                     "future_paths": future_paths,
                     "past_timestamps": past_t,
                     "future_timestamps": future_t,
+                    "past_tokens": [f["sd_token"] for f in past_frames],
+                    "future_tokens": [f["sd_token"] for f in future_frames],
                     "scene_name": scene_name,
+                    "start": start,
                     "dt": dt,
                 })
 
@@ -273,3 +280,85 @@ class NuScenesLatentDataset(Dataset):
             "scene_name":        pair_meta["scene_name"],
             "dt":                pair_meta["dt"],
         }
+
+
+# ---------------------------------------------------------------------------
+# Ego motion
+# ---------------------------------------------------------------------------
+def compute_ego_displacements(dataset: NuScenesLatentDataset) -> dict:
+    """
+    Planar ego displacement [Δx_long, Δy_lat] in meters for every pair, expressed
+    in the ego frame at the last past frame (the prediction anchor):
+
+      ego_past        : first past frame → last past frame
+      ego_future      : last past frame  → last future frame
+      past_duration   : seconds spanned by ego_past
+      future_duration : seconds spanned by ego_future
+
+    The two spans differ (7 vs 8 frame intervals for 8-frame clips), so a
+    constant-velocity forecast must scale ego_past by future/past duration.
+    """
+    from pyquaternion import Quaternion
+    import numpy as np
+
+    nusc = dataset.nusc
+
+    def pose(sd_token):
+        return nusc.get("ego_pose", nusc.get("sample_data", sd_token)["ego_pose_token"])
+
+    ego_past, ego_future, past_dur, future_dur = [], [], [], []
+    for pair in dataset.pairs_records:
+        p_start = pose(pair["past_tokens"][0])
+        p_end = pose(pair["past_tokens"][-1])
+        f_end = pose(pair["future_tokens"][-1])
+        q_inv = Quaternion(p_end["rotation"]).inverse
+
+        v_past = q_inv.rotate(np.array(p_end["translation"]) - np.array(p_start["translation"]))
+        v_fut = q_inv.rotate(np.array(f_end["translation"]) - np.array(p_end["translation"]))
+        ego_past.append([v_past[0], v_past[1]])
+        ego_future.append([v_fut[0], v_fut[1]])
+        past_dur.append(pair["past_timestamps"][-1] - pair["past_timestamps"][0])
+        future_dur.append(pair["future_timestamps"][-1] - pair["past_timestamps"][-1])
+
+    return {
+        "ego_past": torch.tensor(ego_past, dtype=torch.float32),
+        "ego_future": torch.tensor(ego_future, dtype=torch.float32),
+        "past_duration": torch.tensor(past_dur, dtype=torch.float32),
+        "future_duration": torch.tensor(future_dur, dtype=torch.float32),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Rebuild the exact dataset a latent cache was extracted from
+# ---------------------------------------------------------------------------
+def dataset_from_cache(cache: dict, data_root: str | None = None, verbose: bool = False) -> NuScenesLatentDataset:
+    """
+    Rebuilds NuScenesLatentDataset with the cache's own sampling settings and
+    checks that it yields the same pairs, in the same order, as the cache.
+
+    Args:
+        data_root: overrides cache["data_root"] when the data lives elsewhere
+                   (e.g. a cache extracted on another machine).
+    """
+    root = data_root or cache["data_root"]
+    dataset = NuScenesLatentDataset(
+        dataroot=root,
+        version=cache["version"],
+        clip_len=cache["clip_len"],
+        step=cache["step"],
+        use_sweeps=cache["use_sweeps"],
+        target_hz=cache["target_hz"],
+        verbose=verbose,
+    )
+    cached = cache["pairs"]
+    if len(dataset.pairs_records) != len(cached):
+        raise ValueError(
+            f"Dataset at {root} yields {len(dataset.pairs_records)} pairs but the cache has {len(cached)}. "
+            "The data on disk differs from what was extracted; re-run extract_latents.py."
+        )
+    for i, (rec, ref) in enumerate(zip(dataset.pairs_records, cached)):
+        past = [os.path.relpath(p, root) for p in rec["past_paths"]]
+        future = [os.path.relpath(p, root) for p in rec["future_paths"]]
+        if past != ref["past_paths"] or future != ref["future_paths"] or rec["scene_name"] != ref["scene_name"]:
+            raise ValueError(f"Pair {i} on disk does not match the cache; re-run extract_latents.py.")
+    return dataset

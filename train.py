@@ -1,188 +1,89 @@
 """
-train.py — LatentDrive Training with Formal Train/Validation Split
-===================================================================
-Trains a LatentPredictor on 8 driving scenes and rigorously
-evaluates generalization on 2 completely unseen validation scenes.
+train.py — Train the LatentPredictor on cached V-JEPA latents
+==============================================================
+Protocol:
+    - Splits are log-disjoint (src/splits.py): train logs for gradient updates,
+      an inner-validation log for checkpoint selection, and the official
+      held-out scenes as test (never touched here; see eval_test.py).
+    - Checkpoint selection uses inner-validation R² (relative to the
+      training-set centroid).
+    - Validation metrics are computed over the full inner-val set at once.
+    - Each seed writes to its own run directory: results/runs/seed_<seed>/.
 
-Validation Protocol:
-    - Train Scenes (0 to 7) : gradient updates
-    - Val Scenes   (8 to 9) : LOCKED during training, unseen roads
-    - Evaluation            : Evaluated globally across full validation distribution
-    - Checkpoint selection  : Saved based on peak VALIDATION Centered Correlation (ρ) / R²
+Modelling options (all off by default, which reproduces the original model):
+    --context_len K   feed the K most recent non-overlapping clips
+    --pooling grid    predict a grid × grid map of spatial tokens (needs a grid cache)
+    --standardize     train on per-dimension standardized latents
+    --use_ego_motion  add past ego displacement (odometry) as an input token
 
-Pillar 4 Mathematical Rigor:
-    - Target std calibrated to empirical V-JEPA latent spread (γ = 0.20)
-    - Loss scaling balanced: Prediction loss is primary driver (>85% of gradient)
-    - One-sided regularizer: Reg applied strictly to z_pred (zero gradient halving)
-    - Gradient clipping safely bounds total norm without crushing prediction signal
-    - Validation metrics computed globally over full unseen distribution
-
-Outputs:
-    results/checkpoints/best_model.pt     — checkpoint with best generalization on unseen roads
-    results/checkpoints/last_model.pt     — final epoch checkpoint
-    results/training_log.csv              — per-epoch train and val metrics
-    results/runs/                         — TensorBoard logs
+Outputs (in the run directory):
+    best_model.pt / last_model.pt   predictor weights + predictor_config + data_config + cache path
+    training_log.csv                per-epoch train and val metrics
+    tb/                             TensorBoard logs
 """
 
-import os
-import sys
+import argparse
 import csv
+import os
+import shutil
+import sys
 import time
 import warnings
-import argparse
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, TensorDataset
-from torch.utils.tensorboard import SummaryWriter
 
-# ---------------------------------------------------------------------------
-# Path setup
-# ---------------------------------------------------------------------------
 _PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _PROJECT_ROOT)
 
 warnings.filterwarnings("ignore", category=FutureWarning, module="timm")
 warnings.filterwarnings("ignore", message="enable_nested_tensor")
 
-# ---------------------------------------------------------------------------
-# Local imports
-# ---------------------------------------------------------------------------
-from src.dataset import NuScenesLatentDataset
-from src.model import LatentWorldModel
-from src.regularizer import SigReg
-from src.common import set_seed, get_device, validate_cache
-from src.splits import get_mini_splits, get_trainval_splits
-from src.metrics import (
-    centered_cosine_similarity,
-    r2_score_latent,
-    effective_rank,
-    normalized_l2_error,
+from src.cache import get_or_build_cache, latent_stats, prepare_split
+from src.common import default_cache_path, default_run_dir, get_device, get_git_revision_hash, set_seed
+from src.config import DataConfig, PredictorConfig
+from src.metrics import centered_cosine_similarity, effective_rank, normalized_l2_error, r2_score_latent
+from src.model import (
+    StandardizedPredictor,
+    build_predictor,
+    predictor_checkpoint_payload,
+    to_vector,
+    unwrap_predictor,
 )
-from nuscenes.nuscenes import NuScenes
+from src.regularizer import SigReg
+from src.splits import get_splits, split_masks
+
+CSV_FIELDS = [
+    "epoch", "train_loss", "val_loss", "train_cos", "val_cos",
+    "val_centered_rho", "val_r2", "val_rank", "val_nle",
+    "loss_pred", "loss_var", "loss_cov", "lr", "time_s",
+]
 
 
 # ---------------------------------------------------------------------------
-# Configuration
+# Helpers
 # ---------------------------------------------------------------------------
-class Config:
-    # Determinism
-    seed          = 7      # Standardized global seed
-
-    # Dataset
-    data_root     = os.path.join(_PROJECT_ROOT, "data", "nuscenes_mini")
-    version       = "v1.0-mini"
-    clip_len      = 8
-    step          = 2
-    use_sweeps    = True
-
-    # Pretrained cache
-    cache_path    = os.path.join(_PROJECT_ROOT, "data", "latents_pretrained_cache.pt")
-
-    # Model
-    embed_dim     = 768
-    hidden_dim    = 512
-    num_layers    = 3
-    dropout       = 0.1
-
-    # Training
-    epochs        = 25
-    batch_size    = 16
-    lr            = 2e-4
-    weight_decay  = 1e-4
-    num_workers   = 0
-
-    # Loss: Pure Residual Dynamics (SigReg ablated off per P2-3 audit)
-    lambda_pred   = 1.0
-    target_std    = 0.20
-    alpha_var     = 0.0    # Ablated off: frozen targets cannot collapse
-    beta_cov      = 0.0    # Ablated off: pure residual prediction
-
-    # Logging
-    save_dir      = os.path.join(_PROJECT_ROOT, "results", "checkpoints")
-    tb_dir        = os.path.join(_PROJECT_ROOT, "results", "runs")
-    log_csv       = os.path.join(_PROJECT_ROOT, "results", "training_log.csv")
-
-    @staticmethod
-    def get_device():
-        return get_device()
+def make_loader(split, batch_size: int, shuffle: bool, drop_last: bool) -> DataLoader:
+    dataset = TensorDataset(split.x, split.z_future, split.ego_past)
+    return DataLoader(dataset, batch_size=batch_size, shuffle=shuffle, drop_last=drop_last)
 
 
-# ---------------------------------------------------------------------------
-# Latent Caching & Data Helpers
-# ---------------------------------------------------------------------------
-
-def get_or_create_latent_cache(model: LatentWorldModel, cfg: Config, device: torch.device):
-    if os.path.exists(cfg.cache_path):
-        data = torch.load(cfg.cache_path, map_location="cpu")
-        print(f"[Cache] Found pre-extracted latents at: {cfg.cache_path}")
-        # Verify resolution integrity
-        if data.get("resolution", 384) != 384:
-            raise ValueError(f"Cache at {cfg.cache_path} was generated with {data.get('resolution')}px. Native 384px is required.")
-        return data
-
-    print(f"[Cache] First-time setup: Pre-extracting latents (sweeps={cfg.use_sweeps}, step={cfg.step})...")
-    raw_dataset = NuScenesLatentDataset(
-        dataroot=cfg.data_root,
-        version=cfg.version,
-        clip_len=cfg.clip_len,
-        step=cfg.step,
-        use_sweeps=cfg.use_sweeps,
-        target_hz=2.0,
-        verbose=False,
-    )
-    raw_loader = DataLoader(raw_dataset, batch_size=8, shuffle=False, num_workers=0, drop_last=False)
-
-    model.eval()
-    z_past_list, z_future_list = [], []
-
-    with torch.no_grad():
-        for i, batch in enumerate(raw_loader):
-            past = batch["past"].to(device)
-            future = batch["future"].to(device)
-            zp = model.encoder(past)
-            zf = model.encoder(future)
-            z_past_list.append(zp.cpu())
-            z_future_list.append(zf.cpu())
-            if (i + 1) % 15 == 0 or (i + 1) == len(raw_loader):
-                processed = min((i + 1) * 8, len(raw_dataset))
-                print(f"    Progress: {processed}/{len(raw_dataset)} pairs encoded")
-
-    z_past = torch.cat(z_past_list, dim=0)
-    z_future = torch.cat(z_future_list, dim=0)
-
-    # Collect scene names for dynamic, non-hardcoded splitting
-    scene_names = [p["scene_name"] for p in raw_dataset.pairs_records]
-
-    cache_payload = {
-        "z_past": z_past,
-        "z_future": z_future,
-        "model_id": "vjepa2_1_vitb_dist_vitG_384",
-        "target_hz": 2.0,
-        "resolution": 384,
-        "clip_len": cfg.clip_len,
-        "scene_names": scene_names,
-    }
-
-    os.makedirs(os.path.dirname(cfg.cache_path), exist_ok=True)
-    torch.save(cache_payload, cfg.cache_path)
-    print(f"[Cache] Saved pre-extracted latents ({z_past.shape}) to: {cfg.cache_path}\n")
-    return cache_payload
+def prediction_loss(model: nn.Module, z_pred: torch.Tensor, z_true: torch.Tensor) -> torch.Tensor:
+    """MSE in the space the predictor operates in (standardized when --standardize)."""
+    if isinstance(model, StandardizedPredictor):
+        return F.mse_loss(model.standardize(z_pred), model.standardize(z_true))
+    return F.mse_loss(z_pred, z_true)
 
 
-def build_latent_dataloader(z_past: torch.Tensor, z_future: torch.Tensor, batch_size: int, shuffle: bool, drop_last: bool):
-    dataset = TensorDataset(z_past, z_future)
-    loader = DataLoader(dataset, batch_size=batch_size, shuffle=shuffle, drop_last=drop_last)
-    return dataset, loader
-
-
-def save_checkpoint(model: LatentWorldModel, path: str, epoch: int, metrics: dict, optimizer=None, scheduler=None):
+def save_checkpoint(path, model, cfg, epoch, metrics, run_info, optimizer=None, scheduler=None):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     payload = {
-        "epoch":     epoch,
-        "predictor": model.predictor.state_dict(),
-        "metrics":   metrics,
+        "epoch": epoch,
+        "metrics": metrics,
+        **predictor_checkpoint_payload(model, cfg),
+        **run_info,
     }
     if optimizer is not None:
         payload["optimizer"] = optimizer.state_dict()
@@ -191,272 +92,200 @@ def save_checkpoint(model: LatentWorldModel, path: str, epoch: int, metrics: dic
     torch.save(payload, path)
 
 
-def load_checkpoint(model: LatentWorldModel, path: str, optimizer=None, scheduler=None):
-    ckpt = torch.load(path, map_location="cpu")
-    model.predictor.load_state_dict(ckpt["predictor"], strict=True)
-    if optimizer is not None and "optimizer" in ckpt:
-        optimizer.load_state_dict(ckpt["optimizer"])
-    if scheduler is not None and "scheduler" in ckpt:
-        scheduler.load_state_dict(ckpt["scheduler"])
-    print(f"  Loaded checkpoint from epoch {ckpt['epoch']} | {path}")
-    return ckpt["epoch"], ckpt.get("metrics", {})
-
-
 def init_csv_log(path: str, resume: bool = False):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     if resume and os.path.exists(path):
         print(f"[Log] Resuming from existing CSV log: {path}")
         return
-
-    # Archive previous log to prevent silent data loss (Point 27)
     if os.path.exists(path) and os.path.getsize(path) > 0:
-        timestamp = time.strftime("%Y%m%d_%H%M%S")
-        backup_path = path.replace(".csv", f"_{timestamp}.csv")
-        try:
-            import shutil
-            shutil.copy2(path, backup_path)
-            print(f"[Log] Archived previous log to: {backup_path}")
-        except Exception as e:
-            print(f"[Log] Warning: Could not archive previous log: {e}")
-
+        backup_path = path.replace(".csv", f"_{time.strftime('%Y%m%d_%H%M%S')}.csv")
+        shutil.copy2(path, backup_path)
+        print(f"[Log] Archived previous log to: {backup_path}")
     with open(path, "w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=[
-            "epoch", "train_loss", "val_loss", "train_cos", "val_cos",
-            "val_centered_rho", "val_r2", "val_rank", "val_nle",
-            "loss_pred", "loss_var", "loss_cov", "lr", "time_s"
-        ])
-        writer.writeheader()
+        csv.DictWriter(f, fieldnames=CSV_FIELDS).writeheader()
 
 
 def append_csv_log(path: str, row: dict):
     with open(path, "a", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=row.keys())
-        writer.writerow(row)
+        csv.DictWriter(f, fieldnames=CSV_FIELDS).writerow(row)
 
 
 # ---------------------------------------------------------------------------
-# Training Epoch Routine
+# Epoch routines
 # ---------------------------------------------------------------------------
-
-def run_train_epoch(
-    model:        LatentWorldModel,
-    loader:       DataLoader,
-    optimizer:    torch.optim.Optimizer,
-    reg:          SigReg,
-    pred_loss_fn: nn.Module,
-    device:       torch.device,
-    cfg:          Config,
-) -> dict:
+def run_train_epoch(model, loader, optimizer, reg, device, lambda_pred) -> dict:
     model.train()
-    total_loss_sum = 0.0
-    pred_loss_sum  = 0.0
-    var_loss_sum   = 0.0
-    cov_loss_sum   = 0.0
-    raw_cos_sum    = 0.0
-    n_batches      = 0
+    sums = {"loss_total": 0.0, "loss_pred": 0.0, "loss_var": 0.0, "loss_cov": 0.0, "raw_cos": 0.0}
+    n_batches = 0
 
-    for z_past_b, z_future_b in loader:
-        z_past_b   = z_past_b.to(device)
-        z_future_b = z_future_b.to(device)
+    for x_b, z_future_b, ego_b in loader:
+        x_b, z_future_b, ego_b = x_b.to(device), z_future_b.to(device), ego_b.to(device)
 
-        z_pred = model.predictor(z_past_b)
-
-        loss_pred = pred_loss_fn(z_pred, z_future_b)
-        # Point 10: One-sided regularizer strictly on trainable predictions (z_pred only!)
-        loss_var, loss_cov = reg(z_pred)
-        loss_total = cfg.lambda_pred * loss_pred + loss_var + loss_cov
+        z_pred = model(x_b, ego_b)
+        loss_pred = prediction_loss(model, z_pred, z_future_b)
+        # Regularizer acts only on the trainable predictions, never on the frozen targets
+        loss_var, loss_cov = reg(to_vector(z_pred))
+        loss_total = lambda_pred * loss_pred + loss_var + loss_cov
 
         optimizer.zero_grad()
         loss_total.backward()
-        # Point 11: Gradient clipping safely caps total norm
-        nn.utils.clip_grad_norm_(model.predictor.parameters(), max_norm=1.0)
+        nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
         optimizer.step()
 
-        raw_cos = F.cosine_similarity(z_pred.detach(), z_future_b.detach(), dim=1).mean().item()
+        raw_cos = F.cosine_similarity(to_vector(z_pred.detach()), to_vector(z_future_b), dim=1).mean().item()
+        sums["loss_total"] += loss_total.item()
+        sums["loss_pred"] += loss_pred.item()
+        sums["loss_var"] += loss_var.item()
+        sums["loss_cov"] += loss_cov.item()
+        sums["raw_cos"] += raw_cos
+        n_batches += 1
 
-        total_loss_sum += loss_total.item()
-        pred_loss_sum  += loss_pred.item()
-        var_loss_sum   += loss_var.item()
-        cov_loss_sum   += loss_cov.item()
-        raw_cos_sum    += raw_cos
-        n_batches      += 1
-
-    return {
-        "loss_total": total_loss_sum / n_batches,
-        "loss_pred":  pred_loss_sum  / n_batches,
-        "loss_var":   var_loss_sum   / n_batches,
-        "loss_cov":   cov_loss_sum   / n_batches,
-        "raw_cos":    raw_cos_sum    / n_batches,
-    }
+    return {k: v / max(n_batches, 1) for k, v in sums.items()}
 
 
-# ---------------------------------------------------------------------------
-# Validation Evaluation Routine (Global Distribution, Zero Batch Crushing)
-# ---------------------------------------------------------------------------
-
-def evaluate_validation(
-    model:        LatentWorldModel,
-    loader:       DataLoader,
-    mu_train:     torch.Tensor,
-    pred_loss_fn: nn.Module,
-    device:       torch.device,
-) -> dict:
-    """
-    Points 12 & 13: Computes validation metrics globally across the full
-    validation set rather than averaging over non-shuffled mini-batches.
-    """
+@torch.no_grad()
+def evaluate_validation(model, loader, mu_train, device) -> dict:
+    """Metrics over the whole validation set at once (no per-batch averaging)."""
     model.eval()
-    z_pred_list   = []
-    z_future_list = []
-    total_loss_sum = 0.0
+    preds, targets = [], []
+    loss_sum, n = 0.0, 0
+    for x_b, z_future_b, ego_b in loader:
+        x_b, z_future_b, ego_b = x_b.to(device), z_future_b.to(device), ego_b.to(device)
+        z_pred = model(x_b, ego_b)
+        loss_sum += prediction_loss(model, z_pred, z_future_b).item() * x_b.shape[0]
+        n += x_b.shape[0]
+        preds.append(to_vector(z_pred).cpu())
+        targets.append(to_vector(z_future_b).cpu())
 
-    with torch.no_grad():
-        for z_past_b, z_future_b in loader:
-            z_past_b   = z_past_b.to(device)
-            z_future_b = z_future_b.to(device)
-
-            z_pred = model.predictor(z_past_b)
-            loss   = pred_loss_fn(z_pred, z_future_b)
-
-            total_loss_sum += loss.item() * z_past_b.shape[0]
-            z_pred_list.append(z_pred.cpu())
-            z_future_list.append(z_future_b.cpu())
-
-    z_pred_all   = torch.cat(z_pred_list, dim=0)
-    z_future_all = torch.cat(z_future_list, dim=0)
-    N = z_pred_all.shape[0]
-
-    mu_cpu = mu_train.cpu()
-    raw_cos = F.cosine_similarity(z_pred_all, z_future_all, dim=1).mean().item()
-    centered_rho = centered_cosine_similarity(z_pred_all, z_future_all, mu=mu_cpu)
-    r2 = r2_score_latent(z_pred_all, z_future_all, mu=mu_cpu)
-    rank = effective_rank(z_pred_all)
-    nle = normalized_l2_error(z_pred_all, z_future_all)
-
+    z_pred_all, z_future_all = torch.cat(preds), torch.cat(targets)
+    mu = mu_train.cpu()
     return {
-        "val_loss":       total_loss_sum / N,
-        "raw_cos":        raw_cos,
-        "centered_rho":   centered_rho,
-        "r2_score":       r2,
-        "effective_rank": rank,
-        "norm_l2_error":  nle,
+        "val_loss": loss_sum / n,
+        "raw_cos": F.cosine_similarity(z_pred_all, z_future_all, dim=1).mean().item(),
+        "centered_rho": centered_cosine_similarity(z_pred_all, z_future_all, mu=mu),
+        "r2_score": r2_score_latent(z_pred_all, z_future_all, mu=mu),
+        "effective_rank": effective_rank(z_pred_all),
+        "norm_l2_error": normalized_l2_error(z_pred_all, z_future_all),
     }
 
 
 # ---------------------------------------------------------------------------
-# Main Training Loop
+# Main training loop
 # ---------------------------------------------------------------------------
+def train(args):
+    set_seed(args.seed)
+    device = get_device()
 
-def train(cfg: Config, resume_from: str | None = None):
-    # Enforce global determinism (Point 29)
-    set_seed(cfg.seed)
-    device = cfg.get_device()
+    data_cfg = DataConfig(
+        version=args.version,
+        data_root=os.path.abspath(args.data_root),
+        clip_len=args.clip_len,
+        step=args.step,
+        use_sweeps=args.use_sweeps,
+        target_hz=args.target_hz,
+    )
+    pred_cfg = PredictorConfig(
+        num_heads=args.num_heads,
+        num_layers=args.num_layers,
+        hidden_dim=args.hidden_dim,
+        dropout=args.dropout,
+        max_seq_len=max(16, args.context_len),
+        pooling=args.pooling,
+        grid=args.grid,
+        context_len=args.context_len,
+        use_ego_motion=args.use_ego_motion,
+        standardize=args.standardize,
+    )
+    cache_path = os.path.abspath(args.cache_path or default_cache_path(data_cfg, pred_cfg.pooling, pred_cfg.grid))
+    out_dir = args.out_dir or default_run_dir(args.seed)
 
     print(f"\n{'='*75}")
-    print(f"  LatentDrive — Generalization Benchmark (Train / Val Split)")
+    print("  LatentDrive — Predictor Training (log-disjoint train / inner-val)")
     print(f"{'='*75}")
-    print(f"  Device           : {device}")
-    print(f"  Random Seed      : {cfg.seed}")
-    print(f"  Split Mode       : {cfg.split_mode}")
-    print(f"  Epochs           : {cfg.epochs}")
-    print(f"  Batch size       : {cfg.batch_size}")
-    print(f"  Learning Rate    : {cfg.lr}")
-    print(f"  Regularizer      : SigReg (target_std={cfg.target_std}, α={cfg.alpha_var}, β={cfg.beta_cov})")
+    print(f"  Device      : {device} | Seed: {args.seed} | Run dir: {out_dir}")
+    print(f"  Data        : {data_cfg}")
+    print(f"  Predictor   : {pred_cfg}")
+    print(f"  Optimiser   : epochs={args.epochs} batch={args.batch_size} lr={args.lr} wd={args.weight_decay}")
+    print(f"  Regularizer : SigReg(target_std={args.target_std}, α={args.alpha_var}, β={args.beta_cov})")
 
-    # 1. Model
-    print(f"\n[1/4] Building LatentWorldModel...")
-    model = LatentWorldModel(
-        embed_dim=cfg.embed_dim,
-        hidden_dim=cfg.hidden_dim,
-        num_layers=cfg.num_layers,
-    ).to(device)
+    # 1. Latents
+    cache = get_or_build_cache(cache_path, data_cfg, pred_cfg.pooling, pred_cfg.grid, args.encoder_ckpt, device)
+    print(f"  [Cache] {len(cache['scene_names'])} pairs | dt={cache['dt']:.4f}s | "
+          f"lookahead={cache['dt'] * cache['clip_len']:.2f}s | z={tuple(cache['z_past'].shape)}")
 
-    # 2. Data & Split (P0-1 Fix: Strict Log-Disjoint Partitions)
-    print(f"\n[2/4] Partitioning Train & Validation splits...")
-    cache_data = get_or_create_latent_cache(model, cfg, device)
-    validate_cache(cache_data, cfg)
+    # 2. Log-disjoint splits
+    from nuscenes.nuscenes import NuScenes
 
-    z_past = cache_data["z_past"]
-    z_future = cache_data["z_future"]
-    scene_names = cache_data["scene_names"]
-    dt = cache_data.get("dt", 0.0843)
-    print(f"  [Cache Provenance] Model: {cache_data.get('model_id')} | Resolution: {cache_data.get('resolution')} | dt: {dt:.4f}s")
+    nusc = NuScenes(version=data_cfg.version, dataroot=data_cfg.data_root, verbose=False)
+    split_info = get_splits(nusc, data_cfg.version, data_cfg.data_root)
+    masks = split_masks(cache["scene_names"], split_info)
+    print(f"  [Splits] Train     : {sorted(split_info['train'])} ({len(split_info['train_logs'])} logs)")
+    print(f"           Inner-Val : {sorted(split_info['inner_val'])} ({len(split_info['val_logs'])} logs)")
+    print(f"           Test      : {len(split_info['test'])} scenes ({len(split_info['test_logs'])} logs) — not used here")
 
-    nusc = NuScenes(version=cfg.version, dataroot=cfg.data_root, verbose=False)
-    split_info = get_mini_splits(nusc) if "mini" in cfg.version else get_trainval_splits(nusc, dataroot=cfg.data_root)
+    train_split = prepare_split(cache, masks["train"], pred_cfg)
+    val_split = prepare_split(cache, masks["inner_val"], pred_cfg)
+    if len(train_split) == 0 or len(val_split) == 0:
+        raise RuntimeError(f"Empty split (train={len(train_split)}, inner_val={len(val_split)}); "
+                           f"context_len={pred_cfg.context_len} may need more history than the scenes have.")
 
-    train_scenes     = set(split_info["train"])
-    inner_val_scenes = set(split_info["inner_val"])
-    test_scenes      = set(split_info["test"])
+    mu_train = to_vector(train_split.z_future).mean(dim=0, keepdim=True).to(device)
+    mean, std = latent_stats(train_split) if pred_cfg.standardize else (None, None)
+    model = build_predictor(pred_cfg, mean=mean, std=std).to(device)
+    print(f"  Train pairs : {len(train_split)} | Inner-val pairs: {len(val_split)} | "
+          f"Trainable params: {sum(p.numel() for p in model.parameters() if p.requires_grad):,}")
 
-    print(f"  [Log-Disjoint Splits]")
-    print(f"    Train     : {sorted(list(train_scenes))} ({len(split_info['train_logs'])} logs)")
-    print(f"    Inner-Val : {sorted(list(inner_val_scenes))} ({len(split_info['val_logs'])} logs)")
-    print(f"    Test      : {sorted(list(test_scenes))} ({len(split_info['test_logs'])} logs - UNTOUCHED)")
+    train_loader = make_loader(train_split, args.batch_size, shuffle=True,
+                               drop_last=len(train_split) > args.batch_size)
+    val_loader = make_loader(val_split, args.batch_size, shuffle=False, drop_last=False)
 
-    train_mask = torch.tensor([s in train_scenes for s in scene_names], dtype=torch.bool)
-    val_mask   = torch.tensor([s in inner_val_scenes for s in scene_names], dtype=torch.bool)
-    test_mask  = torch.tensor([s in test_scenes for s in scene_names], dtype=torch.bool)
+    # 3. Optimisation
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs, eta_min=args.lr * 0.05)
+    reg = SigReg(target_std=args.target_std, alpha=args.alpha_var, beta=args.beta_cov)
 
-    train_past, val_past = z_past[train_mask], z_past[val_mask]
-    train_future, val_future = z_future[train_mask], z_future[val_mask]
+    run_info = {
+        "data_config": data_cfg.to_dict(),
+        "cache_path": cache_path,
+        "seed": args.seed,
+        "git_hash": get_git_revision_hash(),
+        "train_args": vars(args),
+    }
 
-    # Compute training centroid strictly from training scenes (zero val leakage)
-    mu_train = train_future.float().mean(dim=0, keepdim=True).to(device)
-
-    train_ds, train_loader = build_latent_dataloader(
-        train_past, train_future, batch_size=cfg.batch_size, shuffle=True, drop_last=True
-    )
-    val_ds, val_loader = build_latent_dataloader(
-        val_past, val_future, batch_size=cfg.batch_size, shuffle=False, drop_last=False
-    )
-
-    print(f"  Train Set : {len(train_ds)} pairs ({len(train_loader)} batches/epoch)")
-    print(f"  Inner-Val : {len(val_ds)} pairs ({len(val_loader)} batches, UNSEEN LOG)")
-
-    # 3. Optimizer, Scheduler & Losses
-    optimizer = torch.optim.AdamW(
-        model.trainable_parameters(),
-        lr=cfg.lr,
-        weight_decay=cfg.weight_decay,
-    )
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-        optimizer, T_max=cfg.epochs, eta_min=cfg.lr * 0.05
-    )
-    reg = SigReg(target_std=cfg.target_std, alpha=cfg.alpha_var, beta=cfg.beta_cov)
-    pred_loss_fn = nn.MSELoss()
-
-    start_epoch = 1
-    best_val_r2 = -float("inf")
-    is_resuming = resume_from is not None and os.path.exists(resume_from)
+    start_epoch, best_val_r2 = 1, -float("inf")
+    is_resuming = args.resume is not None and os.path.exists(args.resume)
     if is_resuming:
-        print(f"\n[*] Resuming from: {resume_from}")
-        start_epoch, prev_metrics = load_checkpoint(model, resume_from, optimizer=optimizer, scheduler=scheduler)
-        start_epoch += 1
-        best_val_r2 = prev_metrics.get("val_r2", prev_metrics.get("r2_score", -float("inf")))
+        ckpt = torch.load(args.resume, map_location="cpu", weights_only=True)
+        if PredictorConfig.from_dict(ckpt.get("predictor_config", {})) != pred_cfg:
+            raise ValueError("Resume checkpoint was trained with a different predictor configuration")
+        unwrap_predictor(model).load_state_dict(ckpt["predictor"], strict=True)
+        if "optimizer" in ckpt:
+            optimizer.load_state_dict(ckpt["optimizer"])
+        if "scheduler" in ckpt:
+            scheduler.load_state_dict(ckpt["scheduler"])
+        start_epoch = ckpt["epoch"] + 1
+        best_val_r2 = ckpt.get("metrics", {}).get("val_r2", -float("inf"))
+        print(f"\n[*] Resuming from {args.resume} at epoch {start_epoch}")
 
     # 4. Logging
-    os.makedirs(cfg.save_dir, exist_ok=True)
-    os.makedirs(cfg.tb_dir,   exist_ok=True)
-    writer = SummaryWriter(log_dir=cfg.tb_dir)
-    init_csv_log(cfg.log_csv, resume=is_resuming)
+    from torch.utils.tensorboard import SummaryWriter
 
-    print(f"\n[3/4] Training & Evaluating across {cfg.epochs} epochs...\n")
-    print(f"{'Epoch':>5} | {'TrLoss':>7} | {'ValLoss':>7} | {'TrCos':>6} | {'ValCos':>6} | "
+    os.makedirs(out_dir, exist_ok=True)
+    writer = SummaryWriter(log_dir=os.path.join(out_dir, "tb"))
+    log_csv = os.path.join(out_dir, "training_log.csv")
+    init_csv_log(log_csv, resume=is_resuming)
+
+    print(f"\n{'Epoch':>5} | {'TrLoss':>7} | {'ValLoss':>7} | {'TrCos':>6} | {'ValCos':>6} | "
           f"{'Centered ρ':>10} | {'Val R²':>8} | {'ValRank':>7} | {'ValNLE':>6} | {'LR':>8}")
     print("-" * 92)
 
     t_start = time.time()
-    for epoch in range(start_epoch, cfg.epochs + 1):
+    m_tr = m_val = None
+    for epoch in range(start_epoch, args.epochs + 1):
         t0 = time.time()
-
-        # Train on 8 training scenes
-        m_tr = run_train_epoch(model, train_loader, optimizer, reg, pred_loss_fn, device, cfg)
+        m_tr = run_train_epoch(model, train_loader, optimizer, reg, device, args.lambda_pred)
         scheduler.step()
-
-        # Evaluate globally on held-out unseen scenes
-        m_val = evaluate_validation(model, val_loader, mu_train, pred_loss_fn, device)
-
+        m_val = evaluate_validation(model, val_loader, mu_train, device)
         elapsed = time.time() - t0
         current_lr = scheduler.get_last_lr()[0]
 
@@ -465,89 +294,108 @@ def train(cfg: Config, resume_from: str | None = None):
             f"{m_tr['raw_cos']:>6.4f} | {m_val['raw_cos']:>6.4f} | "
             f"{m_val['centered_rho']:>10.4f} | {m_val['r2_score']:>8.4f} | "
             f"{m_val['effective_rank']:>7.1f} | {m_val['norm_l2_error']:>6.4f} | {current_lr:.1e}",
-            flush=True
+            flush=True,
         )
 
-        # TensorBoard
-        writer.add_scalar("loss/train",          m_tr["loss_total"],      epoch)
-        writer.add_scalar("loss/val",            m_val["val_loss"],       epoch)
-        writer.add_scalar("cossim/train_raw",    m_tr["raw_cos"],         epoch)
-        writer.add_scalar("cossim/val_raw",      m_val["raw_cos"],        epoch)
+        writer.add_scalar("loss/train", m_tr["loss_total"], epoch)
+        writer.add_scalar("loss/val", m_val["val_loss"], epoch)
+        writer.add_scalar("cossim/train_raw", m_tr["raw_cos"], epoch)
+        writer.add_scalar("cossim/val_raw", m_val["raw_cos"], epoch)
         writer.add_scalar("metric/val_centered_rho", m_val["centered_rho"], epoch)
-        writer.add_scalar("metric/val_r2",       m_val["r2_score"],       epoch)
-        writer.add_scalar("metric/val_rank",     m_val["effective_rank"], epoch)
-        writer.add_scalar("metric/val_nle",      m_val["norm_l2_error"],  epoch)
+        writer.add_scalar("metric/val_r2", m_val["r2_score"], epoch)
+        writer.add_scalar("metric/val_rank", m_val["effective_rank"], epoch)
+        writer.add_scalar("metric/val_nle", m_val["norm_l2_error"], epoch)
 
-        # CSV log
-        append_csv_log(cfg.log_csv, {
-            "epoch":            epoch,
-            "train_loss":       round(m_tr["loss_total"], 6),
-            "val_loss":         round(m_val["val_loss"], 6),
-            "train_cos":        round(m_tr["raw_cos"], 6),
-            "val_cos":          round(m_val["raw_cos"], 6),
+        append_csv_log(log_csv, {
+            "epoch": epoch,
+            "train_loss": round(m_tr["loss_total"], 6),
+            "val_loss": round(m_val["val_loss"], 6),
+            "train_cos": round(m_tr["raw_cos"], 6),
+            "val_cos": round(m_val["raw_cos"], 6),
             "val_centered_rho": round(m_val["centered_rho"], 6),
-            "val_r2":           round(m_val["r2_score"], 6),
-            "val_rank":         round(m_val["effective_rank"], 4),
-            "val_nle":          round(m_val["norm_l2_error"], 6),
-            "loss_pred":        round(m_tr["loss_pred"], 6),
-            "loss_var":         round(m_tr["loss_var"], 6),
-            "loss_cov":         round(m_tr["loss_cov"], 6),
-            "lr":               round(current_lr, 8),
-            "time_s":           round(elapsed, 4),
+            "val_r2": round(m_val["r2_score"], 6),
+            "val_rank": round(m_val["effective_rank"], 4),
+            "val_nle": round(m_val["norm_l2_error"], 6),
+            "loss_pred": round(m_tr["loss_pred"], 6),
+            "loss_var": round(m_tr["loss_var"], 6),
+            "loss_cov": round(m_tr["loss_cov"], 6),
+            "lr": round(current_lr, 8),
+            "time_s": round(elapsed, 4),
         })
 
-        # Save checkpoint strictly on best UNSEEN VALIDATION R² score
+        metrics = {
+            "train_cos": m_tr["raw_cos"],
+            "val_cos": m_val["raw_cos"],
+            "val_centered_rho": m_val["centered_rho"],
+            "val_r2": m_val["r2_score"],
+            "val_rank": m_val["effective_rank"],
+        }
         if m_val["r2_score"] > best_val_r2:
             best_val_r2 = m_val["r2_score"]
-            save_checkpoint(model, os.path.join(cfg.save_dir, "best_model.pt"), epoch, {
-                "train_cos":        m_tr["raw_cos"],
-                "val_cos":          m_val["raw_cos"],
-                "val_centered_rho": m_val["centered_rho"],
-                "val_r2":           m_val["r2_score"],
-                "val_rank":         m_val["effective_rank"],
-            }, optimizer=optimizer, scheduler=scheduler)
+            save_checkpoint(os.path.join(out_dir, "best_model.pt"), model, pred_cfg, epoch, metrics, run_info,
+                            optimizer, scheduler)
 
-    save_checkpoint(model, os.path.join(cfg.save_dir, "last_model.pt"), cfg.epochs, {
-        "train_cos":        m_tr["raw_cos"],
-        "val_cos":          m_val["raw_cos"],
-        "val_centered_rho": m_val["centered_rho"],
-        "val_r2":           m_val["r2_score"],
-        "val_rank":         m_val["effective_rank"],
-    }, optimizer=optimizer, scheduler=scheduler)
-    total_time = time.time() - t_start
+    if m_val is not None:
+        save_checkpoint(os.path.join(out_dir, "last_model.pt"), model, pred_cfg, args.epochs, {
+            "train_cos": m_tr["raw_cos"],
+            "val_cos": m_val["raw_cos"],
+            "val_centered_rho": m_val["centered_rho"],
+            "val_r2": m_val["r2_score"],
+            "val_rank": m_val["effective_rank"],
+        }, run_info, optimizer, scheduler)
+    writer.close()
 
     print(f"\n{'='*75}")
-    print(f"  Training Complete in {total_time:.1f}s!")
-    print(f"  Best Unseen Val R² Score: {best_val_r2:.4f}")
-    print(f"  Checkpoint: {cfg.save_dir}/best_model.pt")
+    print(f"  Training complete in {time.time() - t_start:.1f}s")
+    print(f"  Best inner-val R² : {best_val_r2:.4f}")
+    print(f"  Checkpoint        : {os.path.join(out_dir, 'best_model.pt')}")
     print(f"{'='*75}\n")
 
-    writer.close()
+
+def parse_target_hz(value: str) -> float | None:
+    return None if value.lower() in ("none", "full", "native") else float(value)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    data_defaults, pred_defaults = DataConfig(), PredictorConfig()
+    p = argparse.ArgumentParser(description="Train the LatentDrive predictor on cached latents")
+    # Data / cache
+    p.add_argument("--data_root", type=str, default=data_defaults.data_root)
+    p.add_argument("--version", type=str, default=data_defaults.version)
+    p.add_argument("--clip_len", type=int, default=data_defaults.clip_len)
+    p.add_argument("--step", type=int, default=data_defaults.step)
+    p.add_argument("--use_sweeps", action=argparse.BooleanOptionalAction, default=data_defaults.use_sweeps)
+    p.add_argument("--target_hz", type=parse_target_hz, default=data_defaults.target_hz,
+                   help="Sweep subsampling rate; 'none' keeps the native ~12 Hz rate")
+    p.add_argument("--cache_path", type=str, default=None,
+                   help="Latent cache; defaults to a path that encodes the data settings")
+    p.add_argument("--encoder_ckpt", type=str, default=None, help="Only used if the cache must be extracted")
+    # Predictor
+    p.add_argument("--num_heads", type=int, default=pred_defaults.num_heads)
+    p.add_argument("--num_layers", type=int, default=pred_defaults.num_layers)
+    p.add_argument("--hidden_dim", type=int, default=pred_defaults.hidden_dim)
+    p.add_argument("--dropout", type=float, default=pred_defaults.dropout)
+    p.add_argument("--context_len", type=int, default=pred_defaults.context_len)
+    p.add_argument("--pooling", choices=["mean", "grid"], default=pred_defaults.pooling)
+    p.add_argument("--grid", type=int, default=3, help="Grid size for --pooling grid")
+    p.add_argument("--standardize", action="store_true")
+    p.add_argument("--use_ego_motion", action="store_true",
+                   help="Add past ego displacement (odometry) as an input; results are vision + odometry")
+    # Optimisation
+    p.add_argument("--epochs", type=int, default=25)
+    p.add_argument("--batch_size", type=int, default=16)
+    p.add_argument("--lr", type=float, default=2e-4)
+    p.add_argument("--weight_decay", type=float, default=1e-4)
+    p.add_argument("--lambda_pred", type=float, default=1.0)
+    p.add_argument("--target_std", type=float, default=0.20)
+    p.add_argument("--alpha_var", type=float, default=0.0, help="SigReg variance weight (0 = off)")
+    p.add_argument("--beta_cov", type=float, default=0.0, help="SigReg covariance weight (0 = off)")
+    # Run
+    p.add_argument("--seed", type=int, default=7)
+    p.add_argument("--out_dir", type=str, default=None, help="Defaults to results/runs/seed_<seed>")
+    p.add_argument("--resume", type=str, default=None)
+    return p
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Train LatentDrive Transformer Predictor")
-    parser.add_argument("--data_root", type=str, default=None, help="Path to nuScenes dataset root directory")
-    parser.add_argument("--version", type=str, default=None, help="nuScenes dataset version (e.g. v1.0-mini, v1.0-trainval)")
-    parser.add_argument("--cache_path", type=str, default=None, help="Path to pre-extracted latent cache file (.pt)")
-    parser.add_argument("--epochs", type=int, default=None, help="Number of training epochs")
-    parser.add_argument("--batch_size", type=int, default=None, help="Mini-batch size")
-    parser.add_argument("--lr", type=float, default=None, help="Peak learning rate")
-    parser.add_argument("--seed", type=int, default=7, help="Global deterministic random seed (default: 7)")
-    parser.add_argument("--split_mode", type=str, default="standard", choices=["standard", "three_way"], help="Partition strategy: standard (0-7 train, 8-9 val) or three_way (0-6 train, 7 val, 8-9 test)")
-    parser.add_argument("--use_sweeps", action=argparse.BooleanOptionalAction, default=True, help="Use dense sweeps")
-    parser.add_argument("--resume", type=str, default=None, help="Path to checkpoint to resume training from")
-    args = parser.parse_args()
-
-    cfg = Config()
-    if args.data_root  is not None: cfg.data_root  = args.data_root
-    if args.version    is not None: cfg.version    = args.version
-    if args.cache_path is not None: cfg.cache_path = args.cache_path
-    if args.epochs     is not None: cfg.epochs     = args.epochs
-    if args.batch_size is not None: cfg.batch_size = args.batch_size
-    if args.lr         is not None: cfg.lr         = args.lr
-    if args.seed       is not None: cfg.seed       = args.seed
-    if args.split_mode is not None: cfg.split_mode = args.split_mode
-    if args.use_sweeps is not None: cfg.use_sweeps = args.use_sweeps
-
-    train(cfg, resume_from=args.resume)
+    train(build_parser().parse_args())

@@ -1,48 +1,98 @@
 """
 model.py — LatentDrive core architecture
 =========================================
-Three pieces:
+Pieces:
 
-  1. VJEPAEncoder        — frozen V-JEPA 2 ViT-Base backbone
-                           takes a video clip → outputs a latent vector
-  2. LatentPredictor     — small trainable 3-layer Transformer
-                           takes past latent → predicts future latent
-  3. LatentWorldModel    — combines both; the object used in train.py
-                           forward() returns (z_past, z_pred, z_future)
+  1. VJEPAEncoder          — frozen V-JEPA 2.1 ViT-Base backbone
+                             takes a video clip → latent vector (mean pooling)
+                             or a grid of spatial latent tokens (grid pooling)
+  2. LatentPredictor       — small trainable Transformer
+                             takes past latent(s) → predicts the next clip's latent(s)
+  3. StandardizedPredictor — optional wrapper that runs the predictor on
+                             per-dimension standardized latents
+  4. LatentWorldModel      — encoder + predictor, convenient for end-to-end inference
 
-Teacher-student setup
----------------------
-  past clip  → Encoder (frozen) → z_past  → Predictor (trained) → z_pred
-  future clip → Encoder (frozen) → z_future   (stop_gradient, ground truth)
-  Loss = compare z_pred vs z_future
+Checkpoint helpers (`predictor_checkpoint_payload`, `load_predictor`) store and
+rebuild the predictor from its PredictorConfig, so every script evaluates the
+exact architecture that was trained.
 
-Input / Output shapes (all using B = batch size, D = latent dim)
------------------------------------------------------------------
-  clip tensor   : [B, T, C, H, W]  = [B, 8, 3, 384, 384]
-  after reshape : [B, C, T, H, W]  = [B, 3, 8, 384, 384]  (ViT wants channel-first)
-  ViT tokens    : [B, N, D]        where N = (8/2)×(384/16)×(384/16) = 2304, D = 768
-  after mean-pool: [B, D]          = [B, 768]
-  predictor out : [B, D]           = [B, 768]
+Input / Output shapes (B = batch, S = context clips, P = grid², D = 768)
+-----------------------------------------------------------------------
+  clip tensor          : [B, T, C, H, W] = [B, 8, 3, 384, 384]
+  ViT tokens           : [B, N, D], N = (8/2)×(384/16)×(384/16) = 2304
+  mean pooling         : [B, D]
+  grid pooling         : [B, P, D]
+  predictor input      : [B, D] / [B, S, D] (mean)   or   [B, P, D] / [B, S, P, D] (grid)
+  predictor output     : [B, D] (mean)               or   [B, P, D] (grid)
 """
 
-import sys
 import os
+import sys
+import warnings
 from functools import partial
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
+
+from src.config import PROJECT_ROOT, PredictorConfig
+
 
 # ---------------------------------------------------------------------------
-# Make the local V-JEPA 2 source importable
+# V-JEPA 2 source discovery
 # ---------------------------------------------------------------------------
-_VJEPA2_ROOT = os.path.join(
-    os.path.dirname(__file__), "..", "..", "vjepa2_official"
-)
-_VJEPA2_ROOT = os.path.abspath(_VJEPA2_ROOT)
-if _VJEPA2_ROOT not in sys.path:
-    sys.path.insert(0, _VJEPA2_ROOT)
+def _import_vjepa_vit():
+    """
+    Imports Meta's VisionTransformer from the official vjepa2 repository.
 
-from src.models.vision_transformer import VisionTransformer  # noqa: E402
+    Location: $VJEPA2_ROOT, falling back to a `vjepa2_official/` checkout next
+    to this repository.
+    """
+    root = os.environ.get("VJEPA2_ROOT") or os.path.join(os.path.dirname(PROJECT_ROOT), "vjepa2_official")
+    root = os.path.abspath(root)
+    if not os.path.isdir(os.path.join(root, "src", "models")):
+        raise ImportError(
+            f"[VJEPAEncoder] V-JEPA 2 source not found at: {root}\n"
+            "Clone https://github.com/facebookresearch/vjepa2 and point VJEPA2_ROOT at it, e.g.\n"
+            "  export VJEPA2_ROOT=/path/to/vjepa2"
+        )
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    # This project and vjepa2 both ship a top-level `src` package. Python merges
+    # them only while both are namespace packages, so this repo's src/ must
+    # never get an __init__.py.
+    try:
+        from src.models.vision_transformer import VisionTransformer
+    except ModuleNotFoundError as exc:
+        raise ImportError(
+            f"[VJEPAEncoder] Could not import src.models.vision_transformer from {root}. "
+            "Check that neither this repository's src/ nor vjepa2's src/ contains an __init__.py."
+        ) from exc
+    return VisionTransformer
+
+
+def pool_tokens(tokens: torch.Tensor, pooling: str, grid: int, t: int, h: int, w: int) -> torch.Tensor:
+    """
+    Pools ViT tokens [B, N, D] into one vector per clip ("mean" → [B, D]) or a
+    grid × grid map of spatial tokens averaged over time ("grid" → [B, grid², D]).
+    """
+    if pooling == "mean":
+        return tokens.mean(dim=1)
+    if pooling != "grid":
+        raise ValueError(f"Unknown pooling '{pooling}'")
+    B, N, D = tokens.shape
+    if N != t * h * w:
+        raise ValueError(f"Expected {t}×{h}×{w}={t * h * w} tokens, got {N}")
+    # V-JEPA's 3D patch embedding flattens tokens in (time, height, width) order.
+    x = tokens.reshape(B, t, h, w, D).mean(dim=1)      # [B, h, w, D]
+    x = x.permute(0, 3, 1, 2)                          # [B, D, h, w]
+    x = F.adaptive_avg_pool2d(x, grid)                 # [B, D, grid, grid]
+    return x.flatten(2).transpose(1, 2)                # [B, grid², D]
+
+
+def to_vector(z: torch.Tensor) -> torch.Tensor:
+    """Collapses grid tokens [B, P, D] to one vector per clip; passes [B, D] through."""
+    return z.mean(dim=1) if z.dim() == 3 else z
 
 
 # ---------------------------------------------------------------------------
@@ -58,7 +108,7 @@ class VJEPAEncoder(nn.Module):
 
     Forward:
       input  → [B, T, C, H, W]  (our dataset format)
-      output → [B, embed_dim]   (mean-pooled over all patch tokens)
+      output → [B, embed_dim] (mean pooling) or [B, grid², embed_dim] (grid pooling)
     """
 
     EMBED_DIM = 768  # ViT-Base hidden size
@@ -69,6 +119,7 @@ class VJEPAEncoder(nn.Module):
 
     def __init__(self, ckpt_path: str | None = None):
         super().__init__()
+        VisionTransformer = _import_vjepa_vit()
 
         self.backbone = VisionTransformer(
             img_size=self.IMG_SIZE,
@@ -84,14 +135,7 @@ class VJEPAEncoder(nn.Module):
             norm_layer=partial(nn.LayerNorm, eps=1e-6),
         )
 
-        # Enforce official Meta pretrained checkpoint
-        default_ckpt = os.path.join(
-            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-            "checkpoints",
-            "vjepa2_1_vitb_dist_vitG_384.pt",
-        )
-        target_ckpt = ckpt_path or default_ckpt
-
+        target_ckpt = ckpt_path or os.path.join(PROJECT_ROOT, "checkpoints", "vjepa2_1_vitb_dist_vitG_384.pt")
         if not os.path.exists(target_ckpt):
             raise FileNotFoundError(
                 f"[VJEPAEncoder] CRITICAL: Official Meta V-JEPA 2 checkpoint not found at: {target_ckpt}\n"
@@ -103,6 +147,14 @@ class VJEPAEncoder(nn.Module):
         # Freeze ALL encoder parameters — the representation backbone is strictly frozen
         self._freeze()
 
+    @property
+    def token_grid(self) -> tuple[int, int, int]:
+        return (
+            self.NUM_FRAMES // self.TUBELET_SIZE,
+            self.IMG_SIZE[0] // self.PATCH_SIZE,
+            self.IMG_SIZE[1] // self.PATCH_SIZE,
+        )
+
     def _freeze(self):
         """Lock all backbone weights (no gradients) and keep backbone in eval mode."""
         for param in self.backbone.parameters():
@@ -110,58 +162,36 @@ class VJEPAEncoder(nn.Module):
         self.backbone.eval()
 
     def train(self, mode: bool = True):
-        """Override train() to ALWAYS keep the backbone in eval mode.
-
-        Why: calling model.train() on the outer LatentWorldModel would normally
-        switch ALL submodules (including the frozen backbone) to training mode,
-        which activates any internal dropout layers and changes feature values.
-        We always want the backbone to produce deterministic, consistent features.
-        """
-        super().train(mode)        # sets predictor etc. to train/eval
-        self.backbone.eval()       # backbone always stays in eval regardless
+        """Override train() to ALWAYS keep the backbone in eval mode."""
+        super().train(mode)
+        self.backbone.eval()
         return self
 
-    def forward(self, clip: torch.Tensor) -> torch.Tensor:
+    def forward(self, clip: torch.Tensor, pooling: str = "mean", grid: int = 1) -> torch.Tensor:
         """
         Args:
             clip: [B, T, C, H, W]  — batch of video clips (T=8 frames)
 
         Returns:
-            z: [B, embed_dim]       — one latent vector per clip
+            [B, embed_dim] for mean pooling, [B, grid², embed_dim] for grid pooling
         """
-        B, T, C, H, W = clip.shape
-
-        # ViT expects channel-first video: [B, C, T, H, W]
-        x = clip.permute(0, 2, 1, 3, 4)   # [B, C, T, H, W]
-
-        # Backbone forward — returns [B, N_tokens, embed_dim] (24*24*4 = 2304 spatiotemporal tokens)
+        x = clip.permute(0, 2, 1, 3, 4)   # ViT expects channel-first video: [B, C, T, H, W]
         tokens = self.backbone(x)          # [B, 2304, 768]
-
-        # Mean-pool over all spatial-temporal tokens → one vector per clip
-        z = tokens.mean(dim=1)             # [B, 768]
-        return z
+        return pool_tokens(tokens, pooling, grid, *self.token_grid)
 
     def load_pretrained_weights(self, ckpt_path: str):
         """
-        Load a pretrained V-JEPA 2 checkpoint from disk.
-
-        How to get weights:
-          Download from HuggingFace: facebook/vjepa2-vitl-fpc64-256
-          (ViT-Large is the official release; ViT-Base weights are compatible
-           in structure — only embed_dim/depth differ, so use the vit_base
-           factory which produces the right shapes.)
-
-        Usage:
-            encoder.load_pretrained_weights("path/to/checkpoint.pt")
+        Load the pretrained V-JEPA 2.1 ViT-Base checkpoint
+        (vjepa2_1_vitb_dist_vitG_384.pt, distilled from ViT-Giant) from disk.
 
         Args:
             ckpt_path: path to a .pt file containing a state_dict or
-                       a dict with key 'encoder' or 'model'.
+                       a dict with key 'encoder', 'model' or 'state_dict'.
         """
         print(f"[VJEPAEncoder] Loading pretrained weights from: {ckpt_path}")
-        raw = torch.load(ckpt_path, map_location="cpu")
+        # Meta's training checkpoints hold non-tensor objects; only load trusted files here.
+        raw = torch.load(ckpt_path, map_location="cpu", weights_only=False)
 
-        # Handle various checkpoint formats
         if isinstance(raw, dict):
             if "encoder" in raw:
                 state = raw["encoder"]
@@ -191,9 +221,6 @@ class VJEPAEncoder(nn.Module):
             cleaned_state["norm.weight"] = cleaned_state["norms_block.3.weight"]
             cleaned_state["norm.bias"]   = cleaned_state["norms_block.3.bias"]
 
-        state = cleaned_state
-
-        # Strict load verification (Finding P0-4)
         ALLOWED_UNEXPECTED = {
             "img_mod_embed", "video_mod_embed",
             "patch_embed_img.proj.weight", "patch_embed_img.proj.bias",
@@ -202,7 +229,7 @@ class VJEPAEncoder(nn.Module):
             "norms_block.2.weight", "norms_block.2.bias",
             "norms_block.3.weight", "norms_block.3.bias",
         }
-        missing, unexpected = self.backbone.load_state_dict(state, strict=False)
+        missing, unexpected = self.backbone.load_state_dict(cleaned_state, strict=False)
         unexpected_diff = set(unexpected) - ALLOWED_UNEXPECTED
         assert not unexpected_diff, f"Unexpected keys in backbone checkpoint: {unexpected_diff}"
         assert set(missing) <= {"pos_embed"}, f"Missing trainable backbone weights: {missing}"
@@ -214,22 +241,17 @@ class VJEPAEncoder(nn.Module):
 # ---------------------------------------------------------------------------
 class LatentPredictor(nn.Module):
     """
-    A lightweight 3-layer Transformer that predicts the future latent vector
-    given the past latent vector or a sequence of past latent vectors.
+    Pre-LN Transformer that predicts the next clip's latent as a residual
+    update of the most recent clip: z_pred = z_last + Δ(context).
 
-    Supports both:
-      - Single-step input:      z_past of shape [B, embed_dim]
-      - Temporal sequence input: z_past of shape [B, seq_len, embed_dim]
+    Inputs (by pooling mode):
+      mean : [B, D] (one clip) or [B, S, D] (S context clips)        → [B, D]
+      grid : [B, P, D] (one clip) or [B, S, P, D] (S context clips)  → [B, P, D]
+    With use_ego_motion, `ego` [B, 2] (past ego displacement in meters) is added
+    as an extra token.
 
-    Architecture:
-      Linear(embed_dim → hidden_dim)
-      + Learnable Temporal Positional Encoding (up to max_seq_len tokens)
-      + 3 × TransformerEncoderLayer(d_model=hidden_dim, nhead=4, ffn=hidden_dim*4, dropout=0.1)
-      + Linear(hidden_dim → embed_dim)   [residual projection back]
-      + LayerNorm(embed_dim)
-
-    Input:  z_past  [B, embed_dim] or [B, S, embed_dim]
-    Output: z_pred  [B, embed_dim]
+    The output projection is zero-initialised, so an untrained predictor is
+    exactly the copy-the-past baseline.
     """
 
     def __init__(
@@ -240,139 +262,222 @@ class LatentPredictor(nn.Module):
         num_heads: int = 4,
         dropout: float = 0.1,
         max_seq_len: int = 16,
+        pooling: str = "mean",
+        grid: int = 1,
+        use_ego_motion: bool = False,
     ):
         super().__init__()
         self.embed_dim = embed_dim
         self.hidden_dim = hidden_dim
         self.max_seq_len = max_seq_len
+        self.pooling = pooling
+        self.tokens_per_clip = grid * grid if pooling == "grid" else 1
+        self.use_ego_motion = use_ego_motion
 
-        # Project input latents to hidden_dim
         self.input_proj = nn.Linear(embed_dim, hidden_dim)
 
-        # Learnable temporal positional embedding for sequence inputs
+        # Learnable temporal embedding, one per context clip
         self.pos_embed = nn.Parameter(torch.zeros(1, max_seq_len, hidden_dim))
         nn.init.trunc_normal_(self.pos_embed, std=0.02)
 
-        # Standardized 3-layer Transformer Encoder (Pre-LN)
-        # Consistent dropout across all hardware backends (MPS, CUDA, CPU)
+        if pooling == "grid":
+            self.spatial_embed = nn.Parameter(torch.zeros(1, 1, self.tokens_per_clip, hidden_dim))
+            nn.init.trunc_normal_(self.spatial_embed, std=0.02)
+
+        if use_ego_motion:
+            self.ego_proj = nn.Linear(2, hidden_dim)
+            self.ego_embed = nn.Parameter(torch.zeros(1, 1, hidden_dim))
+            nn.init.trunc_normal_(self.ego_embed, std=0.02)
+
         encoder_layer = nn.TransformerEncoderLayer(
             d_model=hidden_dim,
             nhead=num_heads,
             dim_feedforward=hidden_dim * 4,
             dropout=dropout,
             activation="gelu",
-            batch_first=True,   # input is [B, seq_len, hidden_dim]
-            norm_first=True,    # pre-norm for stable optimization
+            batch_first=True,
+            norm_first=True,
         )
         self.transformer = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
 
-        # Project back to embed_dim (predicts residual motion delta_z)
+        # Predicts the residual Δz; zero init → starts exactly as copy-the-past
         self.output_proj = nn.Linear(hidden_dim, embed_dim)
-        # Zero-initialize final layer so model starts exactly as Copy-the-Past (Finding P0-5)
         nn.init.zeros_(self.output_proj.weight)
         nn.init.zeros_(self.output_proj.bias)
 
-    def forward(self, z_past: torch.Tensor) -> torch.Tensor:
-        """
-        Args:
-            z_past: [B, embed_dim] or [B, S, embed_dim]
+    @classmethod
+    def from_config(cls, cfg: PredictorConfig) -> "LatentPredictor":
+        return cls(
+            embed_dim=cfg.embed_dim,
+            hidden_dim=cfg.hidden_dim,
+            num_layers=cfg.num_layers,
+            num_heads=cfg.num_heads,
+            dropout=cfg.dropout,
+            max_seq_len=cfg.max_seq_len,
+            pooling=cfg.pooling,
+            grid=cfg.grid,
+            use_ego_motion=cfg.use_ego_motion,
+        )
 
-        Returns:
-            z_pred: [B, embed_dim] (predicted next latent state via residual integration)
-        """
-        if z_past.dim() == 2:
-            # Single-step input: [B, embed_dim] → [B, 1, embed_dim]
-            x = z_past.unsqueeze(1)
-            z_anchor = z_past
-        elif z_past.dim() == 3:
-            # Temporal sequence input: [B, S, embed_dim]
-            x = z_past
-            z_anchor = z_past[:, -1, :]
-        else:
-            raise ValueError(f"Expected 2D [B, D] or 3D [B, S, D] tensor, got shape {z_past.shape}")
+    def _as_clip_tokens(self, z: torch.Tensor) -> tuple[torch.Tensor, bool]:
+        """Normalises any accepted input to [B, S, P, D]; flag says whether output is a vector."""
+        if self.pooling == "mean":
+            if z.dim() == 2:
+                return z[:, None, None, :], True
+            if z.dim() == 3:
+                return z[:, :, None, :], True
+            raise ValueError(f"mean pooling expects [B, D] or [B, S, D], got {tuple(z.shape)}")
+        if z.dim() == 3:
+            z = z[:, None]
+        if z.dim() != 4 or z.shape[2] != self.tokens_per_clip:
+            raise ValueError(
+                f"grid pooling expects [B, {self.tokens_per_clip}, D] or [B, S, {self.tokens_per_clip}, D], "
+                f"got {tuple(z.shape)}"
+            )
+        return z, False
 
-        seq_len = x.shape[1]
-        if seq_len > self.max_seq_len:
-            raise ValueError(f"Sequence length {seq_len} exceeds max_seq_len {self.max_seq_len}")
+    def forward(self, z_past: torch.Tensor, ego: torch.Tensor | None = None) -> torch.Tensor:
+        x, vector_out = self._as_clip_tokens(z_past)
+        B, S, P, _ = x.shape
+        if S > self.max_seq_len:
+            raise ValueError(f"Context length {S} exceeds max_seq_len {self.max_seq_len}")
+        anchor = x[:, -1]                                          # [B, P, D]
 
-        # Linear projection to hidden_dim
-        x = self.input_proj(x)  # [B, S, hidden_dim]
+        h = self.input_proj(x) + self.pos_embed[:, :S].unsqueeze(2)
+        if self.pooling == "grid":
+            h = h + self.spatial_embed
+        h = h.reshape(B, S * P, self.hidden_dim)
 
-        # Add temporal positional embedding
-        x = x + self.pos_embed[:, :seq_len, :]
+        if self.use_ego_motion:
+            if ego is None:
+                raise ValueError("This predictor was built with use_ego_motion=True and needs `ego` [B, 2]")
+            ego_tok = self.ego_proj(ego.to(h.dtype)).unsqueeze(1) + self.ego_embed
+            h = torch.cat([ego_tok, h], dim=1)
 
-        # Transformer self-attention across temporal sequence
-        x = self.transformer(x)  # [B, S, hidden_dim]
-
-        # Read out the final temporal token representation
-        x_last = x[:, -1, :]     # [B, hidden_dim]
-
-        # Compute residual motion displacement delta_z
-        delta_z = self.output_proj(x_last)  # [B, embed_dim]
-
-        # Residual connection: z_pred = z_anchor + delta_z
-        # Eliminates output LayerNorm distortion (Finding P2-2)
-        z_pred = z_anchor + delta_z
-        return z_pred
+        h = self.transformer(h)
+        delta = self.output_proj(h[:, -P:])                        # tokens of the most recent clip
+        z_pred = anchor + delta
+        return z_pred[:, 0] if vector_out else z_pred
 
 
 # ---------------------------------------------------------------------------
-# 3. LatentWorldModel  (top-level model used in train.py)
+# 3. StandardizedPredictor
+# ---------------------------------------------------------------------------
+class StandardizedPredictor(nn.Module):
+    """
+    Runs a LatentPredictor on per-dimension standardized latents and maps its
+    output back, so callers always see latents in the encoder's original scale.
+    """
+
+    def __init__(self, predictor: LatentPredictor, mean: torch.Tensor, std: torch.Tensor):
+        super().__init__()
+        self.predictor = predictor
+        self.register_buffer("mean", mean.detach().reshape(-1).float().clone())
+        self.register_buffer("std", std.detach().reshape(-1).float().clamp_min(1e-6).clone())
+
+    def standardize(self, z: torch.Tensor) -> torch.Tensor:
+        return (z - self.mean) / self.std
+
+    def destandardize(self, z: torch.Tensor) -> torch.Tensor:
+        return z * self.std + self.mean
+
+    def forward(self, z_past: torch.Tensor, ego: torch.Tensor | None = None) -> torch.Tensor:
+        return self.destandardize(self.predictor(self.standardize(z_past), ego))
+
+
+def unwrap_predictor(module: nn.Module) -> LatentPredictor:
+    return module.predictor if isinstance(module, StandardizedPredictor) else module
+
+
+def build_predictor(
+    cfg: PredictorConfig,
+    mean: torch.Tensor | None = None,
+    std: torch.Tensor | None = None,
+) -> nn.Module:
+    predictor = LatentPredictor.from_config(cfg)
+    if not cfg.standardize:
+        return predictor
+    if mean is None or std is None:
+        raise ValueError("standardize=True needs per-dimension mean and std from the training latents")
+    return StandardizedPredictor(predictor, mean, std)
+
+
+def predictor_checkpoint_payload(module: nn.Module, cfg: PredictorConfig) -> dict:
+    """Weights plus everything needed to rebuild the same predictor later."""
+    standardization = None
+    if isinstance(module, StandardizedPredictor):
+        standardization = {"mean": module.mean.detach().cpu(), "std": module.std.detach().cpu()}
+    return {
+        "predictor": unwrap_predictor(module).state_dict(),
+        "predictor_config": cfg.to_dict(),
+        "standardization": standardization,
+    }
+
+
+def load_predictor(ckpt_path: str, device: torch.device | str = "cpu") -> tuple[nn.Module, PredictorConfig, dict]:
+    """
+    Rebuilds the trained predictor from its checkpoint.
+
+    Returns (predictor in eval mode on `device`, its PredictorConfig, the raw checkpoint dict).
+    Checkpoints written before configs were stored are rebuilt with the
+    PredictorConfig defaults (4 heads), which is what the old train.py used.
+    """
+    if not os.path.exists(ckpt_path):
+        raise FileNotFoundError(f"Checkpoint missing at {ckpt_path}. Train the model first.")
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+
+    if "predictor_config" in ckpt:
+        cfg = PredictorConfig.from_dict(ckpt["predictor_config"])
+    else:
+        warnings.warn(
+            f"{ckpt_path} has no predictor_config; assuming the legacy defaults "
+            "(mean pooling, 4 heads, 3 layers, 512 hidden).",
+            stacklevel=2,
+        )
+        cfg = PredictorConfig()
+
+    stats = ckpt.get("standardization")
+    model = build_predictor(
+        cfg,
+        mean=stats["mean"] if stats else None,
+        std=stats["std"] if stats else None,
+    )
+    unwrap_predictor(model).load_state_dict(ckpt["predictor"], strict=True)
+    model.to(device).eval()
+    return model, cfg, ckpt
+
+
+# ---------------------------------------------------------------------------
+# 4. LatentWorldModel
 # ---------------------------------------------------------------------------
 class LatentWorldModel(nn.Module):
     """
-    Combines VJEPAEncoder (frozen) + LatentPredictor (trainable).
+    Combines VJEPAEncoder (frozen) + predictor (trainable) for end-to-end inference.
 
-    Usage in train.py:
-        model = LatentWorldModel()
-        z_past, z_pred, z_future = model(past_clip, future_clip)
-        loss = prediction_loss(z_pred, z_future) + sigreg_loss(z_pred)
-
-    Only the LatentPredictor parameters will be optimised:
-        optimizer = AdamW(model.predictor.parameters(), ...)
-
-    Args:
-        embed_dim   : latent dimension (768 for ViT-Base)
-        hidden_dim  : predictor hidden size (default 512)
-        num_layers  : predictor Transformer layers (default 3)
+    Training runs on cached latents (see train.py), so it only needs the predictor.
     """
 
-    def __init__(self, embed_dim: int = 768, hidden_dim: int = 512, num_layers: int = 3, encoder_ckpt: str | None = None):
+    def __init__(self, predictor_cfg: PredictorConfig | None = None, encoder_ckpt: str | None = None,
+                 predictor: nn.Module | None = None):
         super().__init__()
+        self.cfg = predictor_cfg or PredictorConfig()
         self.encoder = VJEPAEncoder(ckpt_path=encoder_ckpt)
-        self.predictor = LatentPredictor(embed_dim=embed_dim, hidden_dim=hidden_dim, num_layers=num_layers)
+        self.predictor = predictor if predictor is not None else LatentPredictor.from_config(self.cfg)
 
-    def forward(
-        self,
-        past_clip: torch.Tensor,
-        future_clip: torch.Tensor,
-    ):
-        """
-        Args:
-            past_clip   : [B, T, C, H, W]  — 8 past frames
-            future_clip : [B, T, C, H, W]  — 8 future frames (ground truth)
+    def encode(self, clip: torch.Tensor) -> torch.Tensor:
+        return self.encoder(clip, pooling=self.cfg.pooling, grid=self.cfg.grid)
 
-        Returns:
-            z_past   : [B, embed_dim]  — encoded past (from frozen encoder)
-            z_pred   : [B, embed_dim]  — predicted future (from predictor)
-            z_future : [B, embed_dim]  — encoded future (stop-gradient teacher)
+    def forward(self, past_clip: torch.Tensor, future_clip: torch.Tensor, ego: torch.Tensor | None = None):
         """
-        # Encode past and future clips using frozen encoder (no gradients recorded)
+        Returns (z_past, z_pred, z_future) for a single past clip.
+        """
         with torch.no_grad():
-            z_past = self.encoder(past_clip)         # [B, 768]
-            z_future = self.encoder(future_clip)     # [B, 768]
-
-        # Predict future latent from past latent (trainable path)
-        z_pred = self.predictor(z_past)              # [B, 768]
-
+            z_past = self.encode(past_clip)
+            z_future = self.encode(future_clip)
+        z_pred = self.predictor(z_past, ego)
         return z_past, z_pred, z_future
 
-    def load_pretrained_encoder(self, ckpt_path: str):
-        """Convenience wrapper — delegates to VJEPAEncoder.load_pretrained_weights."""
-        self.encoder.load_pretrained_weights(ckpt_path)
-
     def trainable_parameters(self):
-        """Returns only the predictor parameters — pass these to the optimizer."""
         return self.predictor.parameters()
 
     def num_trainable_params(self) -> int:
@@ -383,41 +488,20 @@ class LatentWorldModel(nn.Module):
 
 
 # ---------------------------------------------------------------------------
-# Quick sanity check (run this file directly)
+# Quick sanity check (from the repo root: python -m src.model; needs no weights)
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":
-    print("=" * 60)
-    print("LatentWorldModel — sanity check")
-    print("=" * 60)
-
-    device = (
-        "mps" if torch.backends.mps.is_available()
-        else "cuda" if torch.cuda.is_available()
-        else "cpu"
-    )
-    print(f"Device: {device}")
-
-    model = LatentWorldModel().to(device)
-
-    print(f"\nTotal parameters   : {model.num_total_params():,}")
-    print(f"Trainable (predictor): {model.num_trainable_params():,}")
-
-    # Dummy batch: 2 clips, 8 frames, 3 channels, 384×384
-    B, T, C, H, W = 2, 8, 3, 384, 384
-    past   = torch.randn(B, T, C, H, W, device=device)
-    future = torch.randn(B, T, C, H, W, device=device)
-
-    print(f"\nInput shape: past={list(past.shape)}, future={list(future.shape)}")
-
-    with torch.no_grad():
-        z_past, z_pred, z_future = model(past, future)
-
-    print(f"\nOutput shapes:")
-    print(f"  z_past   : {list(z_past.shape)}")
-    print(f"  z_pred   : {list(z_pred.shape)}")
-    print(f"  z_future : {list(z_future.shape)}")
-
-    # Check cosine similarity between pred and future (random weights → ~0)
-    cos = torch.nn.functional.cosine_similarity(z_pred, z_future).mean().item()
-    print(f"\nCosine similarity (random weights, expect ~0): {cos:.4f}")
-    print("\n✅  model.py sanity check PASSED")
+    torch.manual_seed(0)
+    for cfg in (
+        PredictorConfig(),
+        PredictorConfig(context_len=4),
+        PredictorConfig(pooling="grid", grid=3, context_len=2, use_ego_motion=True),
+    ):
+        pred = LatentPredictor.from_config(cfg).eval()
+        P = cfg.tokens_per_clip
+        shape = (2, cfg.context_len, cfg.embed_dim) if cfg.pooling == "mean" else (2, cfg.context_len, P, cfg.embed_dim)
+        z = torch.randn(*shape)
+        out = pred(z, torch.randn(2, 2))
+        last = z[:, -1]
+        print(f"{cfg.pooling:>4} | context={cfg.context_len} | out={tuple(out.shape)} | "
+              f"equals copy-the-past at init: {torch.allclose(out, last)}")

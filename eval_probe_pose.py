@@ -1,303 +1,192 @@
 """
-eval_probe_pose.py — Metric Physical Ego-Pose Trajectory Probe (Finding P1-5)
-=============================================================================
-Decodes physical ego-vehicle displacement (in physical meters: [Δx_long, Δy_lat])
-directly from latent world model representations.
+eval_probe_pose.py — Metric Ego-Motion Probe
+============================================
+Decodes the ego vehicle's future displacement [Δx_long, Δy_lat] (meters, in the
+ego frame at the prediction anchor) from latent representations.
 
-Standardized Protocols Evaluated:
-  1. Ground-Truth Feature Upper Bound (Probe on True z_future)
-  2. LatentWorldModel Prediction (Probe on Predicted z_pred)
-  3. Static Past Representation (Probe on z_past)
-  4. Physical Baselines:
-     - Zero Motion (Static Car)
-     - Mean Trajectory (Dataset Centroid)
-     - Constant-Velocity Inertia (Δ_future = Δ_past via Ego Odometry)
+Probes (ridge and a 2-layer MLP) are fit on TRUE future latents of the training
+scenes, then applied to:
+  1. true z_future   (upper bound for this representation)
+  2. predicted z     (the LatentPredictor)
+  3. z_past          (feature baseline: the current clip)
+Grid-pooled latents are flattened before probing.
 
-Evaluated strictly on held-out unseen log-disjoint test scenes via src/splits.py.
+Physical baselines:
+  - Zero motion (static car)
+  - Mean training trajectory
+  - Constant velocity: past displacement scaled by future/past duration
+    (8 vs 7 frame intervals for 8-frame clips)
+
+Ego displacements come from the latent cache, so labels always line up with
+the cached latents. Evaluates inner-val by default; `--split test` must be explicit.
 """
 
+import argparse
 import os
 import sys
-import numpy as np
-import matplotlib.pyplot as plt
-from scipy.stats import pearsonr
-from pyquaternion import Quaternion
 
+import numpy as np
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader, TensorDataset
-from sklearn.linear_model import Ridge
-from sklearn.preprocessing import StandardScaler
-from sklearn.model_selection import GroupKFold
-from nuscenes.nuscenes import NuScenes
 
 _PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _PROJECT_ROOT)
 
-from src.model import LatentPredictor
-from src.dataset import NuScenesLatentDataset
-from src.splits import get_mini_splits
-from src.common import set_seed, get_device, validate_cache
+from src.common import get_device, set_seed
+from src.evaluation import add_eval_args, ensure_results_dir, load_eval_context, predict, split_summary, warn_if_test
 
 
 class MLPProbe(nn.Module):
-    """2-layer MLP probe mapping 768-D latent state to 2D metric displacement [Δx_long, Δy_lat]."""
-    def __init__(self, in_dim: int = 768, hidden_dim: int = 128, out_dim: int = 2):
+    """2-layer MLP probe mapping a latent to 2D metric displacement [Δx_long, Δy_lat]."""
+
+    def __init__(self, in_dim: int, hidden_dim: int = 128, out_dim: int = 2):
         super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(in_dim, hidden_dim),
-            nn.GELU(),
-            nn.Linear(hidden_dim, out_dim),
-        )
+        self.net = nn.Sequential(nn.Linear(in_dim, hidden_dim), nn.GELU(), nn.Linear(hidden_dim, out_dim))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.net(x)
 
 
-def extract_ego_displacements_and_past(dataset: NuScenesLatentDataset):
-    """
-    Extracts past and future physical metric ego displacements in the vehicle body frame:
-      Δ_past  = displacement during past clip in anchor body frame
-      Δ_future = displacement during future clip in anchor body frame
-    """
-    nusc = dataset.nusc
-    filename_to_sd = {sd["filename"]: sd for sd in nusc.sample_data}
-    disp_past = []
-    disp_future = []
-
-    for pair in dataset.pairs_records:
-        p_start_fn = os.path.relpath(pair["past_paths"][0], dataset.dataroot)
-        p_end_fn   = os.path.relpath(pair["past_paths"][-1], dataset.dataroot)
-        f_end_fn   = os.path.relpath(pair["future_paths"][-1], dataset.dataroot)
-
-        p_start_pose = nusc.get("ego_pose", filename_to_sd[p_start_fn]["ego_pose_token"])
-        p_end_pose   = nusc.get("ego_pose", filename_to_sd[p_end_fn]["ego_pose_token"])
-        f_end_pose   = nusc.get("ego_pose", filename_to_sd[f_end_fn]["ego_pose_token"])
-
-        q_end = Quaternion(p_end_pose["rotation"])
-
-        # Past displacement rotated into anchor ego frame
-        v_past_glob = np.array(p_end_pose["translation"]) - np.array(p_start_pose["translation"])
-        v_past_ego = q_end.inverse.rotate(v_past_glob)
-
-        # Future displacement rotated into anchor ego frame
-        v_fut_glob = np.array(f_end_pose["translation"]) - np.array(p_end_pose["translation"])
-        v_fut_ego = q_end.inverse.rotate(v_fut_glob)
-
-        disp_past.append([v_past_ego[0], v_past_ego[1]])
-        disp_future.append([v_fut_ego[0], v_fut_ego[1]])
-
-    return np.array(disp_past, dtype=np.float32), np.array(disp_future, dtype=np.float32)
+def probe_features(z: torch.Tensor) -> np.ndarray:
+    return z.flatten(1).numpy()
 
 
-def run_pose_probe_evaluation():
+def constant_velocity(ego_past: torch.Tensor, past_dur: torch.Tensor, future_dur: torch.Tensor) -> np.ndarray:
+    scale = (future_dur / past_dur.clamp_min(1e-6)).unsqueeze(1)
+    return (ego_past * scale).numpy()
+
+
+def pearson(a: np.ndarray, b: np.ndarray) -> float:
+    from scipy.stats import pearsonr
+
+    if np.std(a) < 1e-12 or np.std(b) < 1e-12:
+        return float("nan")
+    return float(pearsonr(a, b)[0])
+
+
+def row(name, y_true, y_hat, r=None):
+    fde = np.linalg.norm(y_true - y_hat, axis=1).mean()
+    fwd = np.abs(y_true[:, 0] - y_hat[:, 0]).mean()
+    lat = np.abs(y_true[:, 1] - y_hat[:, 1]).mean()
+    r_txt = "N/A" if r is None else f"{r:.4f}"
+    print(f"{name:<38} | {fde:<12.2f} | {fwd:<12.2f} | {lat:<12.2f} | {r_txt:<11}")
+    return fde
+
+
+def main():
+    args = add_eval_args(argparse.ArgumentParser(description="LatentDrive metric ego-motion probe")).parse_args()
     set_seed(7)
     device = get_device()
 
-    print(f"\n{'='*78}")
-    print("  LatentDrive — Downstream Physical Metric Pose Probe (Finding P1-5)")
-    print(f"{'='*78}")
-    print(f"  Device : {device}")
+    ctx = load_eval_context(args.ckpt_path, args.cache_path, args.data_root, device)
+    warn_if_test(args.split, "eval_probe_pose.py")
+    split = ctx.split(args.split, non_overlapping=not args.all_pairs)
+    if len(split) == 0:
+        sys.exit(f"No {args.split} pairs available for this configuration.")
+    train = ctx.train
 
-    # 1. Load latent cache & validate
-    cache_path = os.path.join(_PROJECT_ROOT, "data", "latents_pretrained_cache.pt")
-    if not os.path.exists(cache_path):
-        raise FileNotFoundError(f"Latent cache missing at: {cache_path}")
+    print(f"\n{'='*92}")
+    print("  LatentDrive — Metric Ego-Motion Probe")
+    print(f"{'='*92}")
+    print(f"  Predictor : {ctx.cfg}")
+    if ctx.cfg.use_ego_motion:
+        print("  [!] This predictor receives past ego motion as input: results are vision + odometry.")
+    print(f"  Train     : {len(train)} pairs across {len(set(train.scenes))} scenes")
+    print(f"  {split_summary(ctx, args.split, split)} | lookahead {ctx.lookahead_s:.2f}s")
 
-    cache = torch.load(cache_path, map_location="cpu")
-    validate_cache(cache)
+    y_tr = train.ego_future.numpy()
+    y = split.ego_future.numpy()
+    X_tr = probe_features(train.z_future)
+    X_true = probe_features(split.z_future)
+    X_past = probe_features(split.z_past)
+    X_pred = probe_features(predict(ctx.model, split, device))
 
-    z_past = cache["z_past"]
-    z_future = cache["z_future"]
-    scene_names = cache["scene_names"]
-    dt = cache.get("dt", 0.0843)
-    clip_len = cache.get("clip_len", 8)
-    lookahead_s = dt * clip_len
+    # Ridge probe fit on true training latents, alpha chosen by GroupKFold over training scenes
+    from sklearn.linear_model import Ridge
+    from sklearn.model_selection import GroupKFold
+    from sklearn.preprocessing import StandardScaler
 
-    # 2. Resolve log-disjoint splits
-    nusc = NuScenes(version="v1.0-mini", dataroot=os.path.join(_PROJECT_ROOT, "data", "nuscenes_mini"), verbose=False)
-    split_info = get_mini_splits(nusc)
+    scaler = StandardScaler().fit(X_tr)
+    Xs_tr = scaler.transform(X_tr)
+    scene_order = sorted(set(train.scenes))
+    groups = np.array([scene_order.index(s) for s in train.scenes])
+    best_alpha, best_score = 10.0, -np.inf
+    n_splits = min(5, len(scene_order))
+    if n_splits >= 2:
+        for alpha in (1.0, 10.0, 100.0, 1000.0):
+            scores = [Ridge(alpha=alpha).fit(Xs_tr[tr], y_tr[tr]).score(Xs_tr[va], y_tr[va])
+                      for tr, va in GroupKFold(n_splits=n_splits).split(Xs_tr, y_tr, groups)]
+            if np.mean(scores) > best_score:
+                best_alpha, best_score = alpha, float(np.mean(scores))
+    ridge = Ridge(alpha=best_alpha).fit(Xs_tr, y_tr)
+    y_from_true = ridge.predict(scaler.transform(X_true))
+    y_from_past = ridge.predict(scaler.transform(X_past))
+    y_from_pred = ridge.predict(scaler.transform(X_pred))
 
-    train_scenes = set(split_info["train"])
-    test_scenes  = set(split_info["test"])
-
-    tr_mask   = torch.tensor([s in train_scenes for s in scene_names], dtype=torch.bool)
-    test_mask = torch.tensor([s in test_scenes for s in scene_names], dtype=torch.bool)
-
-    # 3. Load trained predictor
-    ckpt_path = os.path.join(_PROJECT_ROOT, "results", "checkpoints", "best_model.pt")
-    predictor = LatentPredictor(embed_dim=768, hidden_dim=512, num_layers=3, num_heads=8).to(device)
-    if os.path.exists(ckpt_path):
-        ckpt = torch.load(ckpt_path, map_location="cpu")
-        predictor.load_state_dict(ckpt["predictor"], strict=True)
-        print(f"  Loaded predictor checkpoint: epoch {ckpt.get('epoch', '?')}")
-    predictor.eval()
-
-    with torch.no_grad():
-        z_pred = predictor(z_past.to(device)).cpu()
-
-    # 4. Extract ground truth metric displacements
-    print("\n[1/3] Extracting metric ego-pose displacements from nuScenes...")
-    dataset = NuScenesLatentDataset(
-        dataroot=os.path.join(_PROJECT_ROOT, "data", "nuscenes_mini"),
-        version="v1.0-mini",
-        clip_len=clip_len,
-        step=cache.get("step", 2),
-        use_sweeps=True,
-        target_hz=None,
-        verbose=False,
-    )
-    disp_past_all, disp_future_all = extract_ego_displacements_and_past(dataset)
-
-    y_tr_fut   = disp_future_all[tr_mask.numpy()]
-    y_test_fut = disp_future_all[test_mask.numpy()]
-    y_test_pst = disp_past_all[test_mask.numpy()]
-
-    z_tr_fut   = z_future[tr_mask].numpy()
-    z_test_fut = z_future[test_mask].numpy()
-    z_test_prd = z_pred[test_mask].numpy()
-    z_test_pst = z_past[test_mask].numpy()
-
-    tr_groups = np.array([list(train_scenes).index(s) for s in np.array(scene_names)[tr_mask.numpy()]])
-
-    print(f"  Training Set : {len(y_tr_fut)} pairs across {len(train_scenes)} scenes")
-    print(f"  Test Set     : {len(y_test_fut)} pairs across {len(test_scenes)} scenes (Lookahead = {lookahead_s:.2f}s)")
-
-    # -----------------------------------------------------------------------
-    # Physical Baselines on Test Set
-    # -----------------------------------------------------------------------
-    # 1. Zero Motion (Static car)
-    fde_static = np.linalg.norm(y_test_fut, axis=1)
-
-    # 2. Mean Motion
-    mean_motion = y_tr_fut.mean(axis=0, keepdims=True)
-    fde_mean = np.linalg.norm(y_test_fut - mean_motion, axis=1)
-
-    # 3. Constant Velocity (Physical Inertia)
-    fde_cv = np.linalg.norm(y_test_fut - y_test_pst, axis=1)
-    r_cv, _ = pearsonr(y_test_fut[:, 0], y_test_pst[:, 0])
-
-    # -----------------------------------------------------------------------
-    # Probe Protocol 1: Train Ridge on True Latents -> Test on Pred Latents
-    # -----------------------------------------------------------------------
-    print("\n[2/3] Fitting Ridge Probe on True Training Latents (Finding P1-5)...")
-    scaler = StandardScaler()
-    X_tr_scaled = scaler.fit_transform(z_tr_fut)
-    X_test_pred_scaled = scaler.transform(z_test_prd)
-    X_test_true_scaled = scaler.transform(z_test_fut)
-    X_test_past_scaled = scaler.transform(z_test_pst)
-
-    # GroupKFold tuning across training scenes
-    gkf = GroupKFold(n_splits=min(5, len(train_scenes)))
-    best_alpha = 10.0
-    best_score = -float("inf")
-    for alpha in [1.0, 10.0, 100.0, 1000.0]:
-        scores = []
-        for tr_idx, val_idx in gkf.split(X_tr_scaled, y_tr_fut, tr_groups):
-            probe = Ridge(alpha=alpha)
-            probe.fit(X_tr_scaled[tr_idx], y_tr_fut[tr_idx])
-            scores.append(probe.score(X_tr_scaled[val_idx], y_tr_fut[val_idx]))
-        if np.mean(scores) > best_score:
-            best_score = np.mean(scores)
-            best_alpha = alpha
-
-    ridge = Ridge(alpha=best_alpha)
-    ridge.fit(X_tr_scaled, y_tr_fut)
-
-    # Evaluate on Predicted Latents
-    y_pred_from_pred = ridge.predict(X_test_pred_scaled)
-    fde_pred_lat = np.linalg.norm(y_test_fut - y_pred_from_pred, axis=1)
-    r_pred_long, p_pred = pearsonr(y_test_fut[:, 0], y_pred_from_pred[:, 0])
-
-    # Evaluate on True Future Latents (Upper Bound Reference)
-    y_pred_from_true = ridge.predict(X_test_true_scaled)
-    fde_true_lat = np.linalg.norm(y_test_fut - y_pred_from_true, axis=1)
-    r_true_long, _ = pearsonr(y_test_fut[:, 0], y_pred_from_true[:, 0])
-
-    # Evaluate on Past Latents (Feature Baseline Reference)
-    y_pred_from_past = ridge.predict(X_test_past_scaled)
-    fde_past_lat = np.linalg.norm(y_test_fut - y_pred_from_past, axis=1)
-    r_past_long, _ = pearsonr(y_test_fut[:, 0], y_pred_from_past[:, 0])
-
-    # -----------------------------------------------------------------------
-    # Probe Protocol 2: Lightweight 2-Layer MLP Probe
-    # -----------------------------------------------------------------------
-    print("[3/3] Training 2-Layer MLP Probe on True Latents (MILE / UniAD Protocol)...")
-    mlp = MLPProbe(in_dim=768, hidden_dim=128, out_dim=2).to(device)
+    # 2-layer MLP probe on true training latents
+    mlp = MLPProbe(in_dim=X_tr.shape[1]).to(device)
     opt = torch.optim.AdamW(mlp.parameters(), lr=1e-3, weight_decay=1e-4)
-    loss_fn = nn.MSELoss()
-
-    ds_tr = TensorDataset(torch.from_numpy(X_tr_scaled).float(), torch.from_numpy(y_tr_fut).float())
-    loader_tr = DataLoader(ds_tr, batch_size=32, shuffle=True)
-
+    loader = DataLoader(TensorDataset(torch.from_numpy(Xs_tr).float(), torch.from_numpy(y_tr).float()),
+                        batch_size=32, shuffle=True)
     mlp.train()
     for _ in range(40):
-        for bx, by in loader_tr:
-            bx, by = bx.to(device), by.to(device)
-            loss = loss_fn(mlp(bx), by)
+        for bx, by in loader:
+            loss = nn.functional.mse_loss(mlp(bx.to(device)), by.to(device))
             opt.zero_grad()
             loss.backward()
             opt.step()
-
     mlp.eval()
     with torch.no_grad():
-        y_mlp_from_pred = mlp(torch.from_numpy(X_test_pred_scaled).float().to(device)).cpu().numpy()
+        y_mlp_pred = mlp(torch.from_numpy(scaler.transform(X_pred)).float().to(device)).cpu().numpy()
 
-    fde_mlp_pred = np.linalg.norm(y_test_fut - y_mlp_from_pred, axis=1)
-    r_mlp_long, _ = pearsonr(y_test_fut[:, 0], y_mlp_from_pred[:, 0])
+    mean_motion = y_tr.mean(axis=0, keepdims=True)
+    y_cv = constant_velocity(split.ego_past, split.past_duration, split.future_duration)
 
-    # -----------------------------------------------------------------------
-    # Publication Table Output
-    # -----------------------------------------------------------------------
-    print(f"\n{'='*78}")
-    print("  PHYSICAL METRIC EVALUATION RESULTS (HELD-OUT UNSEEN TEST ROADS)")
-    print(f"{'='*78}")
-    print(f"{'Method / Representation':<34} | {'FDE (meters)':<12} | {'Fwd Err (m)':<12} | {'Lat Err (m)':<12} | {'Pearson (r)':<11}")
-    print("-" * 88)
-    print(f"{'Static Baseline (Zero Motion)':<34} | {fde_static.mean():<12.2f} | {np.abs(y_test_fut[:, 0]).mean():<12.2f} | {np.abs(y_test_fut[:, 1]).mean():<12.2f} | {'N/A':<11}")
-    print(f"{'Mean-Trajectory Baseline':<34} | {fde_mean.mean():<12.2f} | {np.abs(y_test_fut[:, 0] - mean_motion[0, 0]).mean():<12.2f} | {np.abs(y_test_fut[:, 1] - mean_motion[0, 1]).mean():<12.2f} | {'0.0000':<11}")
-    print(f"{'Constant-Velocity (Ego Inertia)':<34} | {fde_cv.mean():<12.2f} | {np.abs(y_test_fut[:, 0] - y_test_pst[:, 0]).mean():<12.2f} | {np.abs(y_test_fut[:, 1] - y_test_pst[:, 1]).mean():<12.2f} | {f'{r_cv:.4f}':<11}")
-    print("-" * 88)
-    print(f"{'True z_future (Feature Upper Bound)':<34} | {fde_true_lat.mean():<12.2f} | {np.abs(y_test_fut[:, 0] - y_pred_from_true[:, 0]).mean():<12.2f} | {np.abs(y_test_fut[:, 1] - y_pred_from_true[:, 1]).mean():<12.2f} | {f'{r_true_long:.4f}':<11}")
-    print(f"{'Past z_past (Feature Baseline)':<34} | {fde_past_lat.mean():<12.2f} | {np.abs(y_test_fut[:, 0] - y_pred_from_past[:, 0]).mean():<12.2f} | {np.abs(y_test_fut[:, 1] - y_pred_from_past[:, 1]).mean():<12.2f} | {f'{r_past_long:.4f}':<11}")
-    print(f"{'LatentPredictor Linear Probe (Ours)':<34} | {fde_pred_lat.mean():<12.2f} | {np.abs(y_test_fut[:, 0] - y_pred_from_pred[:, 0]).mean():<12.2f} | {np.abs(y_test_fut[:, 1] - y_pred_from_pred[:, 1]).mean():<12.2f} | {f'{r_pred_long:.4f}':<11}")
-    print(f"{'LatentPredictor MLP Probe (Ours)':<34} | {fde_mlp_pred.mean():<12.2f} | {np.abs(y_test_fut[:, 0] - y_mlp_from_pred[:, 0]).mean():<12.2f} | {np.abs(y_test_fut[:, 1] - y_mlp_from_pred[:, 1]).mean():<12.2f} | {f'{r_mlp_long:.4f}':<11}")
-    print("-" * 88)
-    print(f"  Note: Constant-Velocity operates directly on ego-odometry ground-truth.")
-    print(f"  Latent probes decode metric displacement strictly from vision features.")
-    print(f"{'='*78}\n")
+    print(f"\n  Ridge alpha (GroupKFold over train scenes): {best_alpha:g}")
+    print(f"\n{'Method / representation':<38} | {'FDE (m)':<12} | {'Fwd err (m)':<12} | {'Lat err (m)':<12} | {'Pearson r':<11}")
+    print("-" * 96)
+    row("Static (zero motion)", y, np.zeros_like(y))
+    fde_mean = row("Mean training trajectory", y, np.repeat(mean_motion, len(y), axis=0))
+    fde_cv = row("Constant velocity (odometry)", y, y_cv, pearson(y[:, 0], y_cv[:, 0]))
+    print("-" * 96)
+    row("Ridge probe on true z_future (bound)", y, y_from_true, pearson(y[:, 0], y_from_true[:, 0]))
+    row("Ridge probe on z_past", y, y_from_past, pearson(y[:, 0], y_from_past[:, 0]))
+    fde_pred = row("Ridge probe on predicted z", y, y_from_pred, pearson(y[:, 0], y_from_pred[:, 0]))
+    row("MLP probe on predicted z", y, y_mlp_pred, pearson(y[:, 0], y_mlp_pred[:, 0]))
+    print("-" * 96)
+    print("  Constant velocity uses ego odometry; the probes decode motion from vision latents only.")
+    print(f"{'='*92}\n")
 
-    # Save figure
-    out_fig = os.path.join(_PROJECT_ROOT, "results", "pose_probe_trajectory.png")
-    os.makedirs(os.path.dirname(out_fig), exist_ok=True)
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    out_fig = os.path.join(ensure_results_dir(), f"pose_probe_{args.split}.png")
+    fde_pred_all = np.linalg.norm(y - y_from_pred, axis=1)
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 5), dpi=200)
-
-    # Panel 1: Longitudinal Forward Correlation
-    ax1.scatter(y_test_fut[:, 0], y_pred_from_pred[:, 0], c="#1f77b4", alpha=0.6, edgecolors="none", s=35, label=f"Test Set (N={len(y_test_fut)})")
-    min_val, max_val = min(y_test_fut[:, 0].min(), y_pred_from_pred[:, 0].min()), max(y_test_fut[:, 0].max(), y_pred_from_pred[:, 0].max())
-    ax1.plot([min_val, max_val], [min_val, max_val], "r--", linewidth=1.5, label="Perfect 1:1 Physical Linearity")
-    ax1.set_xlabel("Ground Truth Forward Displacement (meters)", fontsize=10)
-    ax1.set_ylabel("Probe Decoded Displacement (meters)", fontsize=10)
-    ax1.set_title(f"Decoded Forward Motion (r = {r_pred_long:.4f})", fontweight="bold")
+    ax1.scatter(y[:, 0], y_from_pred[:, 0], alpha=0.6, edgecolors="none", s=35, label=f"{args.split} (N={len(y)})")
+    lo, hi = min(y[:, 0].min(), y_from_pred[:, 0].min()), max(y[:, 0].max(), y_from_pred[:, 0].max())
+    ax1.plot([lo, hi], [lo, hi], "r--", linewidth=1.5, label="1:1")
+    ax1.set_xlabel("Ground-truth forward displacement (m)")
+    ax1.set_ylabel("Probe-decoded displacement (m)")
+    ax1.set_title(f"Decoded forward motion from predicted z (r = {pearson(y[:, 0], y_from_pred[:, 0]):.3f})")
     ax1.legend(loc="upper left")
     ax1.grid(True, linestyle=":", alpha=0.6)
-
-    # Panel 2: FDE Histogram
-    ax2.hist(fde_pred_lat, bins=25, color="#2ca02c", alpha=0.7, edgecolor="black", label=f"Predictor Probe (FDE={fde_pred_lat.mean():.2f}m)")
-    ax2.axvline(fde_pred_lat.mean(), color="red", linestyle="--", linewidth=2.0, label=f"Probe FDE: {fde_pred_lat.mean():.2f}m")
-    ax2.axvline(fde_cv.mean(), color="blue", linestyle="-.", linewidth=2.0, label=f"Const-Vel FDE: {fde_cv.mean():.2f}m")
-    ax2.axvline(fde_mean.mean(), color="gray", linestyle=":", linewidth=2.0, label=f"Mean FDE: {fde_mean.mean():.2f}m")
-    ax2.set_xlabel("Final Displacement Error (meters)", fontsize=10)
-    ax2.set_ylabel("Sample Count", fontsize=10)
-    ax2.set_title("Physical Metric Displacement Error (FDE in Meters)", fontweight="bold")
+    ax2.hist(fde_pred_all, bins=25, alpha=0.7, edgecolor="black", label="Ridge probe on predicted z")
+    ax2.axvline(fde_pred, color="red", linestyle="--", linewidth=2.0, label=f"Probe FDE {fde_pred:.2f} m")
+    ax2.axvline(fde_cv, color="blue", linestyle="-.", linewidth=2.0, label=f"Constant velocity {fde_cv:.2f} m")
+    ax2.axvline(fde_mean, color="gray", linestyle=":", linewidth=2.0, label=f"Mean trajectory {fde_mean:.2f} m")
+    ax2.set_xlabel("Final displacement error (m)")
+    ax2.set_ylabel("Pair count")
+    ax2.set_title(f"FDE over {ctx.lookahead_s:.2f}s on {args.split}")
     ax2.legend(loc="upper right")
     ax2.grid(True, linestyle=":", alpha=0.6)
-
     plt.tight_layout()
     plt.savefig(out_fig, bbox_inches="tight")
     plt.close()
-    print(f"[+] Saved physical metric trajectory figure to: {out_fig}")
+    print(f"[+] Saved figure to: {out_fig}")
 
 
 if __name__ == "__main__":
-    run_pose_probe_evaluation()
+    main()

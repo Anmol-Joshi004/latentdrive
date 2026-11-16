@@ -26,8 +26,9 @@ import torch.nn as nn
 _PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _PROJECT_ROOT)
 
-from src.model import LatentWorldModel, VJEPAEncoder, LatentPredictor
+from src.model import VJEPAEncoder, LatentPredictor, load_predictor
 from src.common import set_seed, get_device, count_parameters
+from src.config import PredictorConfig
 
 
 def format_bytes(bytes_val: float) -> str:
@@ -69,22 +70,24 @@ def benchmark_module(
     device: torch.device,
     warmup: int = 10,
     iterations: int = 50,
+    forward=None,
 ) -> dict:
     """
     Measures mean latency and standard deviation over repeated runs.
     """
     module.eval()
+    forward = forward or module
     with torch.no_grad():
         # Warmup passes to stabilize kernels and cache
         for _ in range(warmup):
-            _ = module(sample_input)
+            _ = forward(sample_input)
         sync_device(device)
 
         times = []
         for _ in range(iterations):
             sync_device(device)
             t0 = time.perf_counter()
-            _ = module(sample_input)
+            _ = forward(sample_input)
             sync_device(device)
             t1 = time.perf_counter()
             times.append((t1 - t0) * 1000.0)  # Convert to ms
@@ -103,7 +106,15 @@ def benchmark_module(
     }
 
 
-def run_profiler(target_device: str | None = None, batch_size: int = 1):
+def predictor_inputs(cfg: PredictorConfig, batch_size: int, context_len: int, device) -> torch.Tensor:
+    if cfg.pooling == "grid":
+        shape = (batch_size, context_len, cfg.tokens_per_clip, cfg.embed_dim)
+    else:
+        shape = (batch_size, context_len, cfg.embed_dim)
+    return torch.randn(*shape, device=device)
+
+
+def run_profiler(target_device: str | None = None, batch_size: int = 1, ckpt_path: str | None = None):
     set_seed(7)
 
     if target_device:
@@ -124,21 +135,30 @@ def run_profiler(target_device: str | None = None, batch_size: int = 1):
     print(f"  Baseline Memory  : {get_peak_memory(device)}")
 
     # 1. Profile LatentPredictor
-    print(f"\n[1/3] Profiling LatentPredictor (3-Layer Transformer)...")
-    predictor = LatentPredictor(embed_dim=768, hidden_dim=512, num_layers=3, num_heads=8).to(device)
+    if ckpt_path:
+        predictor, cfg, _ = load_predictor(ckpt_path, device)
+    else:
+        cfg = PredictorConfig()
+        predictor = LatentPredictor.from_config(cfg).to(device)
+    if cfg.use_ego_motion:
+        ego = torch.zeros(batch_size, 2, device=device)
+        model_fn = lambda z: predictor(z, ego)  # noqa: E731
+    else:
+        model_fn = predictor
+    print(f"\n[1/3] Profiling LatentPredictor ({cfg.num_layers}-layer Transformer, {cfg.num_heads} heads, "
+          f"{cfg.pooling} pooling)...")
     p_params = count_parameters(predictor)
     print(f"  Trainable Params : {p_params['trainable']:,} ({p_params['trainable']/1e6:.2f}M)")
     print(f"  Frozen Params    : {p_params['frozen']:,}")
 
-    # Single-step input [B, 768]
-    z_single = torch.randn(batch_size, 768, device=device)
-    bench_p_single = benchmark_module(predictor, z_single, device)
+    z_single = predictor_inputs(cfg, batch_size, 1, device)
+    bench_p_single = benchmark_module(predictor, z_single, device, forward=model_fn)
     print(f"  Single-Step Latency  : {bench_p_single['mean_ms']:.2f} ± {bench_p_single['std_ms']:.2f} ms "
           f"({bench_p_single['throughput_fps']:.1f} rollouts/sec)")
 
-    # Temporal Sequence input [B, 4, 768] (4 historical steps)
-    z_seq = torch.randn(batch_size, 4, 768, device=device)
-    bench_p_seq = benchmark_module(predictor, z_seq, device)
+    # Temporal sequence input with 4 context clips
+    z_seq = predictor_inputs(cfg, batch_size, min(4, cfg.max_seq_len), device)
+    bench_p_seq = benchmark_module(predictor, z_seq, device, forward=model_fn)
     print(f"  4-Step Seq Latency   : {bench_p_seq['mean_ms']:.2f} ± {bench_p_seq['std_ms']:.2f} ms "
           f"({bench_p_seq['throughput_fps']:.1f} rollouts/sec)")
 
@@ -188,6 +208,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Profile LatentDrive on hardware")
     parser.add_argument("--device", type=str, default=None, choices=["cpu", "cuda", "mps"])
     parser.add_argument("--batch_size", type=int, default=1)
+    parser.add_argument("--ckpt_path", type=str, default=None,
+                        help="Profile the predictor architecture stored in this checkpoint")
     args = parser.parse_args()
 
-    run_profiler(target_device=args.device, batch_size=args.batch_size)
+    run_profiler(target_device=args.device, batch_size=args.batch_size, ckpt_path=args.ckpt_path)

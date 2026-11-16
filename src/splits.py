@@ -9,7 +9,8 @@ and MUST NEVER be split across train, inner-val, or test sets.
 Partitions:
   - train     : Driving logs used for gradient updates.
   - inner_val : Disjoint driving log(s) used for epoch selection & hyperparameter tuning.
-  - test      : The official nuScenes held-out validation scenes (untouched until final eval).
+  - test      : The official nuScenes held-out validation scenes. Only eval_test.py
+                evaluates them by default; every other script needs `--split test`.
 """
 
 from nuscenes.nuscenes import NuScenes
@@ -120,8 +121,8 @@ def get_trainval_splits(nusc: NuScenes, dataroot: str | None = None) -> dict[str
     val_logs = set(logs[:n_val_logs])
     tr_logs = set(logs[n_val_logs:])
 
-    train_scenes = [s for log in tr_logs for s in log_to_scenes[log]]
-    inner_val_scenes = [s for log in val_logs for s in log_to_scenes[log]]
+    train_scenes = [s for log in sorted(tr_logs) for s in log_to_scenes[log]]
+    inner_val_scenes = [s for log in sorted(val_logs) for s in log_to_scenes[log]]
 
     # Ensure log-level disjointness
     scene_to_log = {}
@@ -145,3 +146,24 @@ def get_trainval_splits(nusc: NuScenes, dataroot: str | None = None) -> dict[str
         "val_logs": sorted(list(val_log_names)),
         "test_logs": sorted(list(test_log_names)),
     }
+
+
+SPLIT_NAMES = ("train", "inner_val", "test")
+
+
+def get_splits(nusc: NuScenes, version: str, data_root: str | None = None) -> dict[str, list[str]]:
+    """Log-disjoint partitions for whichever nuScenes version the cache was built from."""
+    if "mini" in version:
+        return get_mini_splits(nusc)
+    return get_trainval_splits(nusc, dataroot=data_root)
+
+
+def split_masks(scene_names: list[str], split_info: dict) -> dict:
+    """Boolean masks over cache rows for each split name."""
+    import torch
+
+    masks = {}
+    for name in SPLIT_NAMES:
+        members = set(split_info[name])
+        masks[name] = torch.tensor([s in members for s in scene_names], dtype=torch.bool)
+    return masks
