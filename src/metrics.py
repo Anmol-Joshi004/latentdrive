@@ -100,8 +100,9 @@ def effective_rank(z: torch.Tensor, eps: float = 1e-8) -> float:
     # We use float32 for SVD stability on MPS
     _, S, _ = torch.linalg.svd(z_centered.float(), full_matrices=False)
 
-    # Numerical guard: constant/zero batch has zero effective rank (Audit Rec H1)
-    if S.sum() < 1e-6:
+    # Numerical guard: constant/zero batch has zero effective rank (Audit Rec H1 & P1-2)
+    # A constant batch has no spread at all; clamping would make it look uniform (max rank)
+    if S.sum() < 1e-6 or S.max() <= 1e-5 * max(1.0, z.float().norm().item()):
         return 1.0
 
     # Normalise to get a probability distribution
@@ -369,6 +370,61 @@ def mean_trajectory_baseline(train_waypoints: torch.Tensor, num_samples: int) ->
     """
     mean_wp = train_waypoints.mean(dim=0, keepdim=True)  # [1, K, 2]
     return mean_wp.expand(num_samples, -1, -1)
+
+
+# ---------------------------------------------------------------------------
+# 9. Scene-Level Bootstrap Confidence Intervals (Statistical Rigor)
+# ---------------------------------------------------------------------------
+def scene_bootstrap_ci(
+    stat_fn,
+    groups: list[str],
+    n_boot: int = 1000,
+    seed: int = 0,
+    alpha: float = 0.05,
+) -> dict:
+    """
+    Percentile bootstrap that resamples whole scenes with replacement.
+    Pairs from the same scene are strongly correlated, so resampling individual
+    pairs would understate empirical uncertainty.
+
+    Args:
+        stat_fn : callable(rows: LongTensor) -> float, evaluated on a subset of rows
+        groups  : scene name of every row
+        n_boot  : number of bootstrap resamples (default: 1000)
+        seed    : random seed for reproducibility
+        alpha   : significance level (default: 0.05 -> 95% confidence interval)
+
+    Returns:
+        {"value": float, "low": float, "high": float, "n_scenes": int}
+    """
+    import numpy as np
+
+    scenes = sorted(list(set(groups)))
+    rows_by_scene = {s: [] for s in scenes}
+    for i, g in enumerate(groups):
+        rows_by_scene[g].append(i)
+    rows_by_scene = {s: torch.tensor(v, dtype=torch.long) for s, v in rows_by_scene.items()}
+
+    all_rows = torch.arange(len(groups), dtype=torch.long)
+    value = float(stat_fn(all_rows))
+
+    if len(scenes) <= 1:
+        return {"value": value, "low": value, "high": value, "n_scenes": len(scenes)}
+
+    rng = np.random.default_rng(seed)
+    stats = []
+    for _ in range(n_boot):
+        picks = rng.integers(0, len(scenes), size=len(scenes))
+        sampled_rows = torch.cat([rows_by_scene[scenes[k]] for k in picks])
+        stats.append(float(stat_fn(sampled_rows)))
+
+    low, high = np.quantile(stats, [alpha / 2, 1.0 - alpha / 2])
+    return {
+        "value": value,
+        "low": float(low),
+        "high": float(high),
+        "n_scenes": len(scenes),
+    }
 
 
 # ---------------------------------------------------------------------------

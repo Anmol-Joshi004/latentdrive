@@ -202,6 +202,9 @@ class LatentCockpitHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == "/api/simulate":
             content_length = int(self.headers.get("Content-Length", 0))
+            if content_length > 4096:
+                self.send_error(413, "Payload Too Large")
+                return
             body = self.rfile.read(content_length)
             req = json.loads(body.decode("utf-8"))
             self._handle_simulate(req)
@@ -358,7 +361,6 @@ class LatentCockpitHandler(BaseHTTPRequestHandler):
         body = json.dumps(data).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
-        self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)

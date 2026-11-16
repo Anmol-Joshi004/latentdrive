@@ -14,6 +14,7 @@ Partitions:
 
 from nuscenes.nuscenes import NuScenes
 from nuscenes.utils import splits as nusc_splits
+import torch
 
 
 def get_mini_splits(nusc: NuScenes) -> dict[str, list[str]]:
@@ -155,3 +156,56 @@ def get_trainval_splits(nusc: NuScenes, dataroot: str | None = None) -> dict[str
         "val_logs": sorted(list(val_log_names)),
         "test_logs": sorted(list(test_log_names)),
     }
+
+
+SPLIT_NAMES = ("train", "inner_val", "test")
+
+
+def get_splits(nusc: NuScenes, version: str, data_root: str | None = None) -> dict[str, list[str]]:
+    """Log-disjoint partitions for whichever nuScenes version is provided."""
+    if "mini" in version:
+        return get_mini_splits(nusc)
+    return get_trainval_splits(nusc, dataroot=data_root)
+
+
+def split_masks(scene_names: list[str], split_info: dict) -> dict[str, torch.Tensor]:
+    """Returns boolean masks over cache samples for each split name."""
+    import torch
+    masks = {}
+    for name in SPLIT_NAMES:
+        members = set(split_info[name])
+        masks[name] = torch.tensor([s in members for s in scene_names], dtype=torch.bool)
+    return masks
+
+
+def select_non_overlapping_indices(
+    scene_names: list[str],
+    timestamps: list[float] | None = None,
+    min_spacing_s: float = 1.5,
+) -> torch.Tensor:
+    """
+    Selects indices of pairs that do not overlap in time within the same scene.
+    Prevents temporal autocorrelation from sliding-window sampling during evaluation.
+
+    Args:
+        scene_names: list of scene names for each sample
+        timestamps: list of timestamps (seconds) for each sample (if None, assumes step=1)
+        min_spacing_s: minimum time between consecutive selected samples (default: 1.5s)
+
+    Returns:
+        torch.Tensor of boolean mask indicating selected non-overlapping pairs.
+    """
+    import torch
+    n = len(scene_names)
+    keep = torch.zeros(n, dtype=torch.bool)
+    last_time = {}
+
+    for i in range(n):
+        s = scene_names[i]
+        t = timestamps[i] if timestamps is not None else float(i)
+        if s not in last_time or (t - last_time[s]) >= (min_spacing_s - 1e-4):
+            keep[i] = True
+            last_time[s] = t
+
+    return keep
+

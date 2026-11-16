@@ -37,17 +37,22 @@ import torch.nn as nn
 # Make the local V-JEPA 2 source importable
 # ---------------------------------------------------------------------------
 _VJEPA2_CANDIDATES = [
+    os.environ.get("VJEPA2_ROOT", ""),
     os.path.join(os.path.dirname(__file__), "..", "..", "vjepa2_official"),
     os.path.join(os.path.dirname(__file__), "..", "vjepa2_official"),
     "/raid/asrivastava/vjepa2_official",
+    "/raid/asrivastava/vjepa2",
 ]
 for _candidate in _VJEPA2_CANDIDATES:
+    if not _candidate:
+        continue
     _candidate_abs = os.path.abspath(_candidate)
     if os.path.isdir(_candidate_abs) and _candidate_abs not in sys.path:
         sys.path.insert(0, _candidate_abs)
         break
 
 from src.models.vision_transformer import VisionTransformer  # noqa: E402
+from src.config import TokenPredictorConfig, TrajectoryDecoderConfig, PredictorConfig  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -656,9 +661,10 @@ class LatentWorldModelV2(nn.Module):
         predictor_heads: int = 12,
         num_waypoints: int = 3,
         encoder_ckpt: str | None = None,
+        load_encoder: bool = True,
     ):
         super().__init__()
-        self.encoder = VJEPAEncoder(ckpt_path=encoder_ckpt)
+        self.encoder = VJEPAEncoder(ckpt_path=encoder_ckpt) if load_encoder else None
         self.predictor = TokenPredictor(
             in_dim=embed_dim,
             hidden_dim=predictor_hidden_dim,
@@ -719,6 +725,74 @@ class LatentWorldModelV2(nn.Module):
 
     def num_trainable_params(self) -> int:
         return sum(p.numel() for p in self.trainable_parameters())
+
+
+# ---------------------------------------------------------------------------
+# Checkpoint Serialization & Provenance
+# ---------------------------------------------------------------------------
+def token_model_checkpoint_payload(
+    model: LatentWorldModelV2,
+    predictor_cfg: TokenPredictorConfig,
+    decoder_cfg: TrajectoryDecoderConfig,
+    epoch: int,
+    metrics: dict,
+    run_info: dict | None = None,
+) -> dict:
+    """Weights plus everything needed to rebuild the exact model later."""
+    payload = {
+        "epoch": epoch,
+        "predictor": model.predictor.state_dict(),
+        "trajectory_decoder": model.trajectory_decoder.state_dict(),
+        "velocity_probe": model.velocity_probe.state_dict(),
+        "token_predictor_config": predictor_cfg.to_dict(),
+        "trajectory_decoder_config": decoder_cfg.to_dict(),
+        "metrics": metrics,
+    }
+    if run_info:
+        payload.update(run_info)
+    return payload
+
+
+def load_token_world_model(
+    ckpt_path: str,
+    device: torch.device | str = "cpu",
+    load_encoder: bool = False,
+) -> tuple[LatentWorldModelV2, TokenPredictorConfig, TrajectoryDecoderConfig, dict]:
+    """
+    Rebuilds the trained LatentWorldModelV2 from its checkpoint with full config provenance.
+    """
+    if not os.path.exists(ckpt_path):
+        raise FileNotFoundError(f"Checkpoint not found at: {ckpt_path}")
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+
+    if "token_predictor_config" in ckpt:
+        pred_cfg = TokenPredictorConfig.from_dict(ckpt["token_predictor_config"])
+    else:
+        pred_cfg = TokenPredictorConfig()
+
+    if "trajectory_decoder_config" in ckpt:
+        dec_cfg = TrajectoryDecoderConfig.from_dict(ckpt["trajectory_decoder_config"])
+    else:
+        dec_cfg = TrajectoryDecoderConfig()
+
+    model = LatentWorldModelV2(
+        embed_dim=pred_cfg.in_dim,
+        predictor_hidden_dim=pred_cfg.hidden_dim,
+        predictor_depth=pred_cfg.depth,
+        predictor_heads=pred_cfg.num_heads,
+        num_waypoints=dec_cfg.num_queries,
+        load_encoder=load_encoder,
+    )
+    if "predictor" in ckpt:
+        model.predictor.load_state_dict(ckpt["predictor"])
+    if "trajectory_decoder" in ckpt:
+        model.trajectory_decoder.load_state_dict(ckpt["trajectory_decoder"])
+    if "velocity_probe" in ckpt:
+        model.velocity_probe.load_state_dict(ckpt["velocity_probe"])
+
+    model.to(device)
+    model.eval()
+    return model, pred_cfg, dec_cfg, ckpt
 
 
 # ---------------------------------------------------------------------------

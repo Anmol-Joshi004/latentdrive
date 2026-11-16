@@ -24,9 +24,10 @@ from nuscenes.nuscenes import NuScenes
 _PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _PROJECT_ROOT)
 
-from src.splits import get_mini_splits, get_trainval_splits
+from src.splits import get_mini_splits, get_trainval_splits, select_non_overlapping_indices
 from src.common import validate_cache, get_device, set_seed
-from src.model import LatentPredictor, TokenPredictor, TrajectoryDecoder, VelocityProbe
+from src.config import TokenPredictorConfig, TrajectoryDecoderConfig
+from src.model import LatentPredictor, TokenPredictor, TrajectoryDecoder, VelocityProbe, load_token_world_model
 from src.metrics import (
     cosine_similarity,
     centered_cosine_similarity,
@@ -40,6 +41,7 @@ from src.metrics import (
     compute_fde,
     constant_velocity_trajectory,
     mean_trajectory_baseline,
+    scene_bootstrap_ci,
 )
 from scipy.stats import pearsonr
 from sklearn.linear_model import Ridge
@@ -69,6 +71,8 @@ def evaluate_test_set(
     version: str | None = None,
     cache_path: str | None = None,
     ckpt_path: str | None = None,
+    non_overlapping: bool = False,
+    n_boot: int = 1000,
 ):
     set_seed(7)
     device = get_device()
@@ -128,6 +132,12 @@ def evaluate_test_set(
     train_mask = torch.tensor([s in train_scenes for s in scene_names], dtype=torch.bool)
     test_mask  = torch.tensor([s in test_scenes for s in scene_names], dtype=torch.bool)
 
+    if non_overlapping:
+        timestamps = cache.get("timestamps")
+        non_ov = select_non_overlapping_indices(scene_names, timestamps, min_spacing_s=horizon_s)
+        test_mask = test_mask & non_ov
+        print(f"  [Non-Overlapping] Filtered test pairs using min spacing {horizon_s:.1f}s.")
+
     ckpt = torch.load(ckpt_path, map_location="cpu")
 
     if is_token_v2:
@@ -148,34 +158,16 @@ def evaluate_test_set(
 
         print(f"\n[Data Partitioning]")
         print(f"  Training Pairs   : {len(tr_past)} pairs across {len(train_scenes)} scenes")
-        print(f"  Test Pairs       : {len(te_past)} pairs across {len(test_scenes)} scenes (HELD-OUT)")
+        print(f"  Test Pairs       : {len(te_past)} pairs across {len(test_scenes)} scenes (HELD-OUT, Non-Overlapping={non_overlapping})")
 
         # Compute training centroid strictly on training scenes
         mu_train = tr_future.mean(dim=0, keepdim=True)
 
-        # Load TokenPredictor, TrajectoryDecoder, VelocityProbe
-        model_cfg = ckpt.get("config", {})
-        predictor = TokenPredictor(
-            in_dim=model_cfg.get("embed_dim", 768),
-            hidden_dim=model_cfg.get("predictor_hidden_dim", 384),
-            depth=model_cfg.get("predictor_depth", 6),
-            num_heads=model_cfg.get("predictor_heads", 12),
-        ).to(device)
-        predictor.load_state_dict(ckpt["predictor"], strict=True)
-        predictor.eval()
-
-        trajectory_decoder = TrajectoryDecoder(
-            in_dim=model_cfg.get("embed_dim", 768),
-            num_waypoints=model_cfg.get("num_waypoints", 3),
-        ).to(device)
-        trajectory_decoder.load_state_dict(ckpt["trajectory_decoder"], strict=True)
-        trajectory_decoder.eval()
-
-        velocity_probe = VelocityProbe(
-            in_dim=model_cfg.get("embed_dim", 768),
-        ).to(device)
-        velocity_probe.load_state_dict(ckpt["velocity_probe"], strict=True)
-        velocity_probe.eval()
+        # Load TokenPredictor, TrajectoryDecoder, VelocityProbe with config provenance
+        model_v2, pred_cfg, dec_cfg, _ = load_token_world_model(ckpt_path, device=device, load_encoder=False)
+        predictor = model_v2.predictor
+        trajectory_decoder = model_v2.trajectory_decoder
+        velocity_probe = model_v2.velocity_probe
 
         # Inference on Test Set
         with torch.no_grad():
@@ -279,6 +271,37 @@ def evaluate_test_set(
         print(f"\n--- 3. VEHICLE DYNAMICS PROBE ---")
         print(f"  Forward Speed v_x   : MSE = {speed_mse:.4f} (m/s)², Pearson r = {speed_corr:.4f}")
         print(f"  Steering Yaw Rate ω : MSE = {yaw_mse:.6f} (rad/s)², Pearson r = {yaw_corr:.4f}")
+
+        # 4. Scene-Level Bootstrap Confidence Intervals (95% CI)
+        test_scene_list = [scene_names[i] for i in range(len(scene_names)) if test_mask[i]]
+
+        def ade_stat(idx):
+            return compute_ade(te_pred_wps[idx], te_wps[idx])
+        def fde_stat(idx):
+            return compute_fde(te_pred_wps[idx], te_wps[idx])
+        def speed_stat(idx):
+            s_gt = gt_speeds[idx.numpy()]
+            s_p = pred_speeds[idx.numpy()]
+            if np.std(s_gt) > 1e-4 and np.std(s_p) > 1e-4:
+                return float(pearsonr(s_gt, s_p)[0])
+            return 0.0
+        def yaw_stat(idx):
+            y_gt = gt_yaw[idx.numpy()]
+            y_p = pred_yaw[idx.numpy()]
+            if np.std(y_gt) > 1e-4 and np.std(y_p) > 1e-4:
+                return float(pearsonr(y_gt, y_p)[0])
+            return 0.0
+
+        ci_ade = scene_bootstrap_ci(ade_stat, test_scene_list, n_boot=n_boot)
+        ci_fde = scene_bootstrap_ci(fde_stat, test_scene_list, n_boot=n_boot)
+        ci_speed = scene_bootstrap_ci(speed_stat, test_scene_list, n_boot=n_boot)
+        ci_yaw = scene_bootstrap_ci(yaw_stat, test_scene_list, n_boot=n_boot)
+
+        print(f"\n--- 4. STATISTICAL CONFIDENCE INTERVALS (95% Scene-Bootstrap, B={n_boot}) ---")
+        print(f"  Trajectory ADE : {ci_ade['value']:.2f} m  [95% CI: {ci_ade['low']:.2f}, {ci_ade['high']:.2f}]")
+        print(f"  Trajectory FDE : {ci_fde['value']:.2f} m  [95% CI: {ci_fde['low']:.2f}, {ci_fde['high']:.2f}]")
+        print(f"  Speed v_x r    : {ci_speed['value']:.4f}     [95% CI: {ci_speed['low']:.4f}, {ci_speed['high']:.4f}]")
+        print(f"  Yaw Rate ω_z r : {ci_yaw['value']:.4f}     [95% CI: {ci_yaw['low']:.4f}, {ci_yaw['high']:.4f}]")
         print(f"{'='*78}\n")
 
         # Save Report JSON
@@ -293,6 +316,7 @@ def evaluate_test_set(
             "horizon_seconds": 1.5,
             "test_scenes": sorted(list(test_scenes)),
             "n_test_pairs": len(te_past),
+            "non_overlapping": non_overlapping,
             "latent_token_metrics": {
                 "predict_the_mean": {"mse": round(mse_mean, 6), "smooth_l1": round(l1_mean, 6), "r2": round(r2_mean, 4)},
                 "copy_the_past": {"mse": round(mse_copy, 6), "smooth_l1": round(l1_copy, 6), "r2": round(r2_copy, 4)},
@@ -309,6 +333,14 @@ def evaluate_test_set(
             "velocity_probe": {
                 "speed_mse": round(speed_mse, 4), "speed_pearson_r": round(speed_corr, 4),
                 "yaw_rate_mse": round(yaw_mse, 6), "yaw_rate_pearson_r": round(yaw_corr, 4),
+            },
+            "confidence_intervals_95": {
+                "ade_meters": {"value": round(ci_ade["value"], 3), "low": round(ci_ade["low"], 3), "high": round(ci_ade["high"], 3)},
+                "fde_meters": {"value": round(ci_fde["value"], 3), "low": round(ci_fde["low"], 3), "high": round(ci_fde["high"], 3)},
+                "speed_pearson_r": {"value": round(ci_speed["value"], 4), "low": round(ci_speed["low"], 4), "high": round(ci_speed["high"], 4)},
+                "yaw_rate_pearson_r": {"value": round(ci_yaw["value"], 4), "low": round(ci_yaw["low"], 4), "high": round(ci_yaw["high"], 4)},
+                "n_scenes": ci_ade["n_scenes"],
+                "n_boot": n_boot,
             },
         }
         with open(report_path, "w") as f:
@@ -421,6 +453,8 @@ if __name__ == "__main__":
     parser.add_argument("--version", type=str, default=None, help="nuScenes version (e.g. v1.0-mini, v1.0-trainval)")
     parser.add_argument("--cache_path", type=str, default=None, help="Path to latent cache (.pt)")
     parser.add_argument("--ckpt_path", type=str, default=None, help="Path to model checkpoint (.pt)")
+    parser.add_argument("--non_overlapping", action="store_true", help="Evaluate strictly on non-overlapping test temporal windows")
+    parser.add_argument("--n_boot", type=int, default=1000, help="Scene-level bootstrap resamples for 95%% CIs (default: 1000)")
     args = parser.parse_args()
 
     evaluate_test_set(
@@ -428,4 +462,6 @@ if __name__ == "__main__":
         version=args.version,
         cache_path=args.cache_path,
         ckpt_path=args.ckpt_path,
+        non_overlapping=args.non_overlapping,
+        n_boot=args.n_boot,
     )

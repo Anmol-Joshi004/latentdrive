@@ -50,12 +50,14 @@ warnings.filterwarnings("ignore", message="enable_nested_tensor")
 # Local imports
 # ---------------------------------------------------------------------------
 from src.dataset import NuScenesLatentDataset
+from src.config import TokenPredictorConfig, TrajectoryDecoderConfig
 from src.model import (
     LatentWorldModel,
     TokenPredictor,
     TrajectoryDecoder,
     VelocityProbe,
     LatentWorldModelV2,
+    token_model_checkpoint_payload,
 )
 from src.regularizer import SigReg
 from src.common import set_seed, get_device, validate_cache
@@ -729,12 +731,25 @@ def train_token_world_model_v2(cfg: Config, resume_from: str | None = None):
             if val_token_r2 > best_val_r2: best_val_r2 = val_token_r2
 
             best_ckpt_path = os.path.join(cfg.save_dir, "best_model.pt")
-            torch.save({
+            pred_cfg = TokenPredictorConfig(
+                in_dim=cfg.embed_dim,
+                hidden_dim=cfg.predictor_hidden_dim,
+                depth=cfg.predictor_depth,
+                num_heads=cfg.predictor_heads,
+            )
+            dec_cfg = TrajectoryDecoderConfig(
+                in_dim=cfg.embed_dim,
+                num_queries=cfg.num_waypoints,
+                horizon_seconds=cfg.horizon_s,
+            )
+            payload = {
                 "epoch": epoch,
                 "model_type": "token_v2",
                 "predictor": predictor.state_dict(),
                 "trajectory_decoder": trajectory_decoder.state_dict(),
                 "velocity_probe": velocity_probe.state_dict(),
+                "token_predictor_config": pred_cfg.to_dict(),
+                "trajectory_decoder_config": dec_cfg.to_dict(),
                 "metrics": {
                     "val_loss": val_loss,
                     "val_token_r2": val_token_r2,
@@ -750,7 +765,8 @@ def train_token_world_model_v2(cfg: Config, resume_from: str | None = None):
                     "predictor_heads": cfg.predictor_heads,
                     "num_waypoints": cfg.num_waypoints,
                 },
-            }, best_ckpt_path)
+            }
+            torch.save(payload, best_ckpt_path)
 
     total_time = time.time() - t_start
     print(f"\n{'='*78}")

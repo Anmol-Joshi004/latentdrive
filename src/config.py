@@ -1,0 +1,107 @@
+"""
+config.py — Centralized Configuration for LatentDrive (Data & Models)
+====================================================================
+Defines single sources of truth for data sampling, 144-token predictor,
+and trajectory decoder architectures. Serialized directly into checkpoints
+and offline caches for exact provenance tracking and reproducibility.
+"""
+
+import os
+from dataclasses import asdict, dataclass, fields
+
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _from_dict(cls, data: dict):
+    known = {f.name for f in fields(cls)}
+    return cls(**{k: v for k, v in data.items() if k in known})
+
+
+@dataclass
+class DataConfig:
+    """How video clips and pairs are sampled from nuScenes CAM_FRONT."""
+    version: str = "v1.0-mini"
+    data_root: str = os.path.join(PROJECT_ROOT, "data", "nuscenes_mini")
+    clip_len: int = 8
+    step: int = 2
+    use_sweeps: bool = True
+    target_hz: float | None = None  # None = native sweep rate (~12 Hz, dt ≈ 0.083 s)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "DataConfig":
+        return _from_dict(cls, data)
+
+    def sampling_signature(self) -> dict:
+        """Settings that determine the exact frames in each sample pair."""
+        return {
+            "version": self.version,
+            "clip_len": self.clip_len,
+            "step": self.step,
+            "use_sweeps": self.use_sweeps,
+            "target_hz": self.target_hz,
+        }
+
+
+@dataclass
+class TokenPredictorConfig:
+    """Architecture configuration for the 144-token Spatio-Temporal ViT Predictor."""
+    in_dim: int = 768
+    hidden_dim: int = 384
+    depth: int = 6
+    num_heads: int = 12
+    mlp_ratio: float = 4.0
+    grid_size: int = 6
+    grid_depth: int = 4
+    dropout: float = 0.0
+
+    @property
+    def num_tokens(self) -> int:
+        return self.grid_depth * self.grid_size * self.grid_size  # 4 * 6 * 6 = 144
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "TokenPredictorConfig":
+        return _from_dict(cls, data)
+
+
+@dataclass
+class TrajectoryDecoderConfig:
+    """Configuration for the Cross-Attention Physical Trajectory Decoder."""
+    in_dim: int = 768
+    num_queries: int = 3
+    horizon_seconds: float = 1.5
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "TrajectoryDecoderConfig":
+        return _from_dict(cls, data)
+
+
+@dataclass
+class PredictorConfig:
+    """Legacy single-vector Predictor configuration (maintained for v1 backward compatibility)."""
+    embed_dim: int = 768
+    hidden_dim: int = 512
+    num_layers: int = 3
+    num_heads: int = 4
+    dropout: float = 0.1
+    max_seq_len: int = 16
+    pooling: str = "mean"
+    grid: int = 1
+    context_len: int = 1
+    use_ego_motion: bool = False
+    standardize: bool = False
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "PredictorConfig":
+        return _from_dict(cls, data)
