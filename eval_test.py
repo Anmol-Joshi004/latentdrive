@@ -329,7 +329,9 @@ def evaluate_test_set(
         # Save Report JSON
         results_dir = os.path.join(_PROJECT_ROOT, "results")
         os.makedirs(results_dir, exist_ok=True)
-        report_path = os.path.join(results_dir, "test_metrics_token_v2.json")
+        pred_engine = getattr(pred_cfg, "predictor_type", "token_v2")
+        report_path = os.path.join(results_dir, f"test_metrics_{pred_engine}.json")
+        legacy_report_path = os.path.join(results_dir, "test_metrics_token_v2.json")
         report = {
             "model_type": "token_v2",
             "git_hash": git_hash,
@@ -366,6 +368,8 @@ def evaluate_test_set(
             },
         }
         with open(report_path, "w") as f:
+            json.dump(report, f, indent=2)
+        with open(legacy_report_path, "w") as f:
             json.dump(report, f, indent=2)
         print(f"[+] Saved authoritative test report to: {report_path}")
         return

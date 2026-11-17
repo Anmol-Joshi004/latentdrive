@@ -263,6 +263,7 @@ def run_extraction(
 
             all_tokens[indices] = toks.cpu().to(torch.float16)
             all_z_pooled[indices] = z_pool.cpu().to(torch.float16)
+            del clips_tensor, toks, z_pool
 
             if (i + 1) % 20 == 0 or (i + 1) == len(clip_loader):
                 elapsed = time.time() - t0
@@ -273,6 +274,9 @@ def run_extraction(
 
     encode_time = time.time() - t0
     print(f"[Encoder] Completed encoding in {encode_time:.1f}s ({num_clips / max(encode_time, 1e-4):.1f} clips/s).")
+    del encoder
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
 
     # Assemble pairs
     print("\n[Pairs] Assembling 1.5s horizon dataset pairs...")

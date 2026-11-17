@@ -28,7 +28,7 @@ fi
 attempt=1
 while true; do
     echo "--- Transfer Attempt ${attempt} at $(date) ---"
-    rsync -avP --append --timeout=30 \
+    rsync -avP --append \
         -e "${SSH_CMD}" \
         "${LOCAL_PATH}" "${REMOTE_USER}@${REMOTE_HOST}:${REMOTE_DEST}" || true
 

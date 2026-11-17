@@ -18,9 +18,10 @@
 set -euo pipefail
 
 echo "================================================================="
-echo "  Slurm Job ID    : ${SLURM_JOB_ID}"
+echo "  Slurm Job ID    : ${SLURM_JOB_ID:-manual}"
 echo "  Submit Host     : $(hostname)"
-echo "  Allocated GPU   : ${CUDA_VISIBLE_DEVICES:-0}"
+export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-7}"
+echo "  Allocated GPU   : ${CUDA_VISIBLE_DEVICES}"
 echo "  Start Time      : $(date)"
 echo "================================================================="
 
@@ -41,30 +42,30 @@ fi
 # Print GPU status
 nvidia-smi
 
-PREDICTOR_TYPE="${PREDICTOR_TYPE:-custom_ac}"  # "custom_ac" (ours) or "meta_ac" (official Meta V-JEPA 2-AC)
-TOKEN_CACHE="${WORK_DIR}/data/tokens_144_cache_255scenes.pt"
+TOKEN_CACHE="${WORK_DIR}/data/tokens_144_cache_510scenes.pt"
 
-# Roadmap Step 1: Pre-extract 144 spatio-temporal tokens & physical waypoints at 1.5s horizon
+# Roadmap Step 1: Pre-extract 144 spatio-temporal tokens & physical waypoints at 1.5s horizon across 510 scenes
 if [ ! -f "${TOKEN_CACHE}" ]; then
     echo "================================================================="
-    echo "  [Roadmap Step 1] Extracting 144 tokens & 1.5s waypoints across scenes..."
+    echo "  [Roadmap Step 1] Extracting 144 tokens & 1.5s waypoints across 510 scenes..."
     echo "================================================================="
     python scripts/extract_tokens_255.py \
         --dataroot "${DATA_ROOT}" \
         --version v1.0-trainval \
         --output "${TOKEN_CACHE}" \
-        --batch_size 32 \
+        --batch_size 16 \
         --num_workers 8
 fi
 
-# Roadmap Steps 1 & 2: Train TokenPredictor V2 + TrajectoryDecoder + VelocityProbe
+# =============================================================================
+# Candidate A: Custom Lightweight AC Predictor (Roadmap Steps 1 & 2)
+# =============================================================================
 echo "================================================================="
-echo "  [Roadmap Steps 1 & 2] Training Token Predictor & Trajectory Decoder..."
-echo "  Predictor Engine: ${PREDICTOR_TYPE}"
+echo "  [Candidate A] Training Custom AC Token Predictor (30 Epochs)..."
 echo "================================================================="
 python train.py \
     --model_type token_v2 \
-    --predictor_type "${PREDICTOR_TYPE}" \
+    --predictor_type custom_ac \
     --token_cache_path "${TOKEN_CACHE}" \
     --data_root "${DATA_ROOT}" \
     --version v1.0-trainval \
@@ -73,16 +74,41 @@ python train.py \
     --lr 0.00015 \
     --seed 7
 
-# Run One-Shot Test Set Evaluation on 43 Held-Out Test Scenes
 echo "================================================================="
-echo "  [Evaluation] Strictly One-Shot Held-Out Test Set Evaluation..."
+echo "  [Candidate A Evaluation] Strictly One-Shot Test Set Evaluation..."
 echo "================================================================="
 python eval_test.py \
     --cache_path "${TOKEN_CACHE}" \
-    --ckpt_path "${WORK_DIR}/results/checkpoints/best_model.pt" \
+    --ckpt_path "${WORK_DIR}/results/checkpoints/best_model_custom_ac.pt" \
+    --data_root "${DATA_ROOT}" \
+    --version v1.0-trainval
+
+# =============================================================================
+# Candidate B: Meta V-JEPA 2-AC Official Engine (Roadmap Steps 1 & 2)
+# =============================================================================
+echo "================================================================="
+echo "  [Candidate B] Training Meta V-JEPA 2-AC Predictor (30 Epochs)..."
+echo "================================================================="
+python train.py \
+    --model_type token_v2 \
+    --predictor_type meta_ac \
+    --token_cache_path "${TOKEN_CACHE}" \
+    --data_root "${DATA_ROOT}" \
+    --version v1.0-trainval \
+    --epochs 30 \
+    --batch_size 64 \
+    --lr 0.00015 \
+    --seed 7
+
+echo "================================================================="
+echo "  [Candidate B Evaluation] Strictly One-Shot Test Set Evaluation..."
+echo "================================================================="
+python eval_test.py \
+    --cache_path "${TOKEN_CACHE}" \
+    --ckpt_path "${WORK_DIR}/results/checkpoints/best_model_meta_ac.pt" \
     --data_root "${DATA_ROOT}" \
     --version v1.0-trainval
 
 echo "================================================================="
-echo "  Job Complete at: $(date)"
+echo "  Both Candidates Complete at: $(date)"
 echo "================================================================="

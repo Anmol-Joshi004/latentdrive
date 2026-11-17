@@ -858,6 +858,8 @@ def train_token_world_model_v2(cfg: Config, resume_from: str | None = None):
                 }
             )
             torch.save(payload, best_ckpt_path)
+            engine_ckpt_path = os.path.join(cfg.save_dir, f"best_model_{cfg.predictor_type}.pt")
+            torch.save(payload, engine_ckpt_path)
 
     total_time = time.time() - t_start
     print(f"\n{'='*78}")
