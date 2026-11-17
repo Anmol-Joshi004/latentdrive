@@ -148,7 +148,10 @@ latentdrive/
 │   ├── splits.py                       # Log-disjoint partition generator
 │   └── metrics.py                      # Centered cosine, R^2, effective rank, NLE
 ├── train.py                            # Model training with log-disjoint validation
+├── train_flow.py                       # Flow matching path head training (WA-JEPA action stream)
 ├── eval_test.py                        # Strictly one-shot test set evaluation
+├── eval_flow.py                        # One-shot multi-seed test evaluation of the flow path head
+├── test_flow.py                        # Unit tests for the flow path head
 ├── eval_probe_pose.py                  # Downstream metric ego-pose decoder probe
 ├── benchmark_baselines.py              # Log-disjoint baseline comparison suite
 ├── benchmark_rollout.py                # Multi-step autoregressive horizon benchmark
@@ -213,6 +216,22 @@ pip install -r requirements.txt
   ```bash
   sbatch sbatch_train.sh
   ```
+
+### 4. Flow Matching Path Head (WA-JEPA action stream, path only)
+
+Generates multiple candidate 1.5 s ego paths from the cached past tokens via conditional flow matching
+([WA-JEPA](https://arxiv.org/abs/2608.20974), Eq. 11–16), using the V2 token cache from `scripts/extract_tokens_255.py`.
+
+* **Condition**: `tokens_past` only (`ego_speed` / `ego_yaw_rate` are derived from the 0.5 s future pose and would leak the target).
+* **Target**: per-step standardized waypoints $Y$ at 0.5 s, 1.0 s, 1.5 s; noisy path $Y_t = (1-t)\epsilon + tY$.
+* **Head** (`src/flow.py`): small MMDiT (joint attention over scene and path tokens, adaLN-zero on flow time + pooled scene) predicting the clean path; MSE loss.
+* **Inference**: 4 Euler steps on $v = (\hat{Y} - Y_t)/(1-t)$ from independent noise draws → K candidates; top-1 is the candidate medoid.
+
+```bash
+python train_flow.py --token_cache_path data/tokens_144_cache_mini.pt --epochs 60
+python eval_flow.py  --token_cache_path data/tokens_144_cache_mini.pt --plot results/flow_candidates.png
+python test_flow.py  # unit tests, no data required
+```
 
 ---
 

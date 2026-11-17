@@ -168,6 +168,20 @@ def get_splits(nusc: NuScenes, version: str, data_root: str | None = None) -> di
     return get_trainval_splits(nusc, dataroot=data_root)
 
 
+def resolve_cache_splits(cache_path: str, version: str, data_root: str | None = None) -> dict[str, list[str]]:
+    """Log-disjoint splits for a token cache, preferring the pre-computed 255-scene JSON when present."""
+    import os
+    import json
+
+    splits_cached = os.path.join(os.path.dirname(os.path.abspath(cache_path)), "splits_trainval_255.json")
+    if "255" in os.path.basename(cache_path) and os.path.exists(splits_cached):
+        with open(splits_cached) as f:
+            print(f"  [Splits Resolver] Loaded pre-computed log-disjoint splits from: {splits_cached}")
+            return json.load(f)
+    nusc = NuScenes(version=version, dataroot=data_root, verbose=False)
+    return get_splits(nusc, version, data_root=data_root)
+
+
 def split_masks(scene_names: list[str], split_info: dict) -> dict[str, torch.Tensor]:
     """Returns boolean masks over cache samples for each split name."""
     import torch

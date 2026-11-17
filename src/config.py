@@ -92,6 +92,36 @@ class TrajectoryDecoderConfig:
 
 
 @dataclass
+class FlowPathConfig:
+    """WA-JEPA-style conditional flow matching head over the future ego path (x-prediction)."""
+    in_dim: int = 768
+    hidden_dim: int = 256
+    depth: int = 4
+    num_heads: int = 8
+    mlp_ratio: float = 4.0
+    dropout: float = 0.0
+    grid_size: int = 6
+    grid_depth: int = 4
+    num_waypoints: int = 3
+    waypoint_dim: int = 2
+    horizon_seconds: float = 1.5
+    # Flow time distribution during training: "logit_normal" (SD3 / MMDiT) or "uniform"
+    t_sampling: str = "logit_normal"
+    logit_mean: float = 0.0
+    logit_std: float = 1.0
+    # Inference defaults (WA-JEPA uses 4 sampling steps)
+    num_sampling_steps: int = 4
+    num_candidates: int = 6
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "FlowPathConfig":
+        return _from_dict(cls, data)
+
+
+@dataclass
 class TrainingLossConfig:
     """Consolidated loss and optimization hyperparameters synthesized from Auto-JEPA, WA-JEPA, and V-JEPA 2-AC."""
     lr: float = 1.5e-4
