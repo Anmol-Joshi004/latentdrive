@@ -27,15 +27,21 @@ Input / Output shapes (all using B = batch size, D = latent dim)
 
 import sys
 import os
+import math
 from functools import partial
 import numpy as np
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 # ---------------------------------------------------------------------------
-# Make the local V-JEPA 2 source importable
+# Make local project root and local V-JEPA 2 source importable
 # ---------------------------------------------------------------------------
+_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
+
 _VJEPA2_CANDIDATES = [
     os.environ.get("VJEPA2_ROOT", ""),
     os.path.join(os.path.dirname(__file__), "..", "..", "vjepa2_official"),
@@ -487,17 +493,18 @@ def get_3d_sincos_pos_embed(
 
 
 # ---------------------------------------------------------------------------
-# 5. TokenPredictor (Step 1 of Master Roadmap)
+# 5. TokenPredictor (Candidate A: Custom Lightweight AC Predictor)
 # ---------------------------------------------------------------------------
 class TokenPredictor(nn.Module):
     """
-    Spatio-Temporal Token Grid Predictor based on Meta's VisionTransformerPredictor.
+    Spatio-Temporal Token Grid Predictor with Action Conditioning.
     Preserves 144 spatial tokens (4 temporal tubelets x 6 x 6 spatial grid)
     to enable attention across objects, lane boundaries, and dynamic obstacles.
 
     Architecture:
       - Linear projection: embed_dim (768) -> predictor_embed_dim (384)
       - Fixed 3D sin-cos spatio-temporal positional encoding [1, 144, 384]
+      - Action conditioning: vehicle [v_x, omega_z] encoded into an action prefix token
       - 6 x TransformerEncoderLayer (Pre-LN, 12 heads, d_ff=1536, GELU)
       - LayerNorm(384)
       - Output linear projection: 384 -> 768, ZERO-INITIALIZED
@@ -517,6 +524,8 @@ class TokenPredictor(nn.Module):
         grid_size: int = 6,
         grid_depth: int = 4,
         dropout: float = 0.0,
+        use_action_cond: bool = True,
+        action_embed_dim: int = 2,
     ):
         super().__init__()
         self.in_dim = in_dim
@@ -524,11 +533,20 @@ class TokenPredictor(nn.Module):
         self.depth = depth
         self.num_heads = num_heads
         self.num_tokens = grid_depth * grid_size * grid_size
+        self.use_action_cond = use_action_cond
 
         self.in_proj = nn.Linear(in_dim, hidden_dim)
 
         pe = get_3d_sincos_pos_embed(hidden_dim, grid_size=grid_size, grid_depth=grid_depth)
         self.register_buffer("pos_embed", torch.from_numpy(pe).float().unsqueeze(0))
+
+        if use_action_cond:
+            self.action_encoder = nn.Sequential(
+                nn.Linear(action_embed_dim, hidden_dim // 2),
+                nn.GELU(),
+                nn.Linear(hidden_dim // 2, hidden_dim),
+            )
+            self.action_pos_embed = nn.Parameter(torch.zeros(1, 1, hidden_dim))
 
         encoder_layer = nn.TransformerEncoderLayer(
             d_model=hidden_dim,
@@ -543,74 +561,232 @@ class TokenPredictor(nn.Module):
         self.norm = nn.LayerNorm(hidden_dim, eps=1e-6)
         self.out_proj = nn.Linear(hidden_dim, in_dim)
 
+        # Meta V-JEPA 2 depth-dependent residual block rescaling: 1 / sqrt(2 * layer_id)
+        for layer_id, layer in enumerate(self.transformer.layers):
+            scale = 1.0 / math.sqrt(2.0 * (layer_id + 1))
+            layer.self_attn.out_proj.weight.data.mul_(scale)
+            layer.linear2.weight.data.mul_(scale)
+
         # Zero-initialize final projection to start as perfect identity
         nn.init.zeros_(self.out_proj.weight)
         nn.init.zeros_(self.out_proj.bias)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, actions: torch.Tensor | None = None) -> torch.Tensor:
         """
         Args:
             x: [B, 144, 768] past token grid
+            actions: [B, 2] optional vehicle actions [v_x, omega_z]
         Returns:
             pred: [B, 144, 768] predicted future token grid
         """
         h = self.in_proj(x) + self.pos_embed
-        h = self.transformer(h)
-        h = self.norm(h)
-        delta = self.out_proj(h)
+
+        if self.use_action_cond and actions is not None:
+            if actions.dim() == 3:
+                actions = actions.mean(dim=1)
+            act_tok = self.action_encoder(actions).unsqueeze(1) + self.action_pos_embed  # [B, 1, hidden_dim]
+            h_cat = torch.cat([act_tok, h], dim=1)  # [B, 145, hidden_dim]
+            h_out = self.transformer(h_cat)
+            h_vis = h_out[:, 1:, :]
+        else:
+            h_vis = self.transformer(h)
+
+        h_vis = self.norm(h_vis)
+        delta = self.out_proj(h_vis)
         return x + delta
 
 
 # ---------------------------------------------------------------------------
-# 6. TrajectoryDecoder (Step 2 of Master Roadmap)
+# 5b. MetaPredictorAC (Candidate B: Official Meta V-JEPA 2-AC Engine)
 # ---------------------------------------------------------------------------
-class TrajectoryDecoder(nn.Module):
+class MetaPredictorAC(nn.Module):
     """
-    Decodes physical ego-vehicle waypoints (x, y) in meters from the predicted
-    spatio-temporal token grid representation.
+    Official Meta V-JEPA 2-AC Predictor adapted for Autonomous Driving.
+    Preserves:
+      - Block-causal attention masking
+      - Interleaved action and state tokens per temporal frame [B, T, 2 + H*W, D]
+      - Layer depth weight rescaling
+      - LayerNorm feature normalization
+    """
+
+    def __init__(
+        self,
+        in_dim: int = 768,
+        hidden_dim: int = 384,
+        depth: int = 6,
+        num_heads: int = 12,
+        grid_size: int = 6,
+        grid_depth: int = 4,
+        action_embed_dim: int = 2,
+        use_residual: bool = True,
+    ):
+        super().__init__()
+        self.in_dim = in_dim
+        self.hidden_dim = hidden_dim
+        self.grid_depth = grid_depth
+        self.grid_size = grid_size
+        self.use_residual = use_residual
+
+        # Ensure vjepa2_official is accessible on sys.path
+        import sys
+        vjepa_path = os.path.abspath(os.path.join(os.path.dirname(os.path.dirname(__file__)), "vjepa2_official"))
+        if vjepa_path not in sys.path:
+            sys.path.insert(0, vjepa_path)
+
+        from src.models.ac_predictor import VisionTransformerPredictorAC
+
+        self.predictor = VisionTransformerPredictorAC(
+            img_size=(grid_size * 16, grid_size * 16),
+            patch_size=16,
+            num_frames=grid_depth * 2,
+            tubelet_size=2,
+            embed_dim=in_dim,
+            predictor_embed_dim=hidden_dim,
+            depth=depth,
+            num_heads=num_heads,
+            action_embed_dim=action_embed_dim,
+            use_rope=False,
+        )
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        actions: torch.Tensor | None = None,
+        states: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """
+        Args:
+            x: [B, 144, 768] past token grid
+            actions: [B, 2] forward speed v_x and yaw rate omega_z
+            states:  [B, 2] or None (defaults to actions)
+        Returns:
+            pred: [B, 144, 768]
+        """
+        B = x.shape[0]
+        device = x.device
+        if actions is None:
+            actions = torch.zeros(B, self.grid_depth, 2, device=device)
+        elif actions.dim() == 2:
+            actions = actions.unsqueeze(1).repeat(1, self.grid_depth, 1)
+
+        if states is None:
+            states = actions
+        elif states.dim() == 2:
+            states = states.unsqueeze(1).repeat(1, self.grid_depth, 1)
+
+        pred = self.predictor(x, actions, states)
+        if self.use_residual:
+            return x + pred
+        return pred
+
+
+# ---------------------------------------------------------------------------
+# 6. MultimodalTrajectoryDecoder (Drive-JEPA / Auto-JEPA Standard)
+# ---------------------------------------------------------------------------
+class MultimodalTrajectoryDecoder(nn.Module):
+    """
+    Decodes physical ego-vehicle waypoints (x, y) in meters with multimodal mode diversity (K=6)
+    inspired by Drive-JEPA and Auto-JEPA.
 
     Architecture:
-      - K learnable waypoint query embeddings [K=3, embed_dim]
-        corresponding to t + 0.5s, t + 1.0s, and t + 1.5s
-      - Multi-head Cross-Attention: queries attend over the 144 spatio-temporal tokens
-      - LayerNorm + 2-layer MLP projection to [x_longitudinal, y_lateral] (meters)
+      - K=6 mode query embeddings [K, num_waypoints, embed_dim]
+        representing distinct driving modes (e.g., straight-fast, straight-slow,
+        gentle-left, gentle-right, sharp-left, sharp-right).
+      - Cross-Attention over predicted 144 spatio-temporal tokens.
+      - Trajectory MLP: decodes [B, K, num_waypoints, 2] waypoints in meters.
+      - Mode Scorer MLP: predicts categorical confidence logits [B, K] over the modes.
     """
 
     def __init__(
         self,
         in_dim: int = 768,
         num_waypoints: int = 3,
+        num_modes: int = 6,
         num_heads: int = 8,
         mlp_hidden: int = 256,
     ):
         super().__init__()
         self.num_waypoints = num_waypoints
-        self.query_embed = nn.Parameter(torch.randn(1, num_waypoints, in_dim) * 0.02)
+        self.num_modes = num_modes
+        self.in_dim = in_dim
+
+        self.mode_query_embed = nn.Parameter(
+            torch.randn(num_modes, num_waypoints, in_dim) * 0.02
+        )
         self.cross_attn = nn.MultiheadAttention(
             embed_dim=in_dim,
             num_heads=num_heads,
             batch_first=True,
         )
         self.norm = nn.LayerNorm(in_dim, eps=1e-6)
-        self.mlp = nn.Sequential(
+        self.traj_mlp = nn.Sequential(
             nn.Linear(in_dim, mlp_hidden),
             nn.GELU(),
             nn.Linear(mlp_hidden, 2),
         )
+        self.mode_scorer = nn.Sequential(
+            nn.Linear(in_dim * num_waypoints, mlp_hidden),
+            nn.GELU(),
+            nn.Linear(mlp_hidden, 1),
+        )
 
-    def forward(self, tokens: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        tokens: torch.Tensor,
+        return_all_modes: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor] | torch.Tensor:
         """
         Args:
-            tokens: [B, 144, 768] predicted future tokens (or past tokens for ablation)
-        Returns:
-            waypoints: [B, 3, 2] metric waypoints [x_long, y_lat] in meters
+            tokens: [B, 144, in_dim]
+            return_all_modes: if True, returns (all_trajs [B, K, 3, 2], mode_logits [B, K])
+                              if False, returns best/most-likely trajectory [B, 3, 2]
         """
         B = tokens.shape[0]
-        queries = self.query_embed.expand(B, -1, -1)
-        attn_out, _ = self.cross_attn(query=queries, key=tokens, value=tokens)
-        h = self.norm(queries + attn_out)
-        waypoints = self.mlp(h)
-        return waypoints
+        queries = self.mode_query_embed.unsqueeze(0).expand(B, -1, -1, -1)  # [B, K, M, D]
+        queries_flat = queries.reshape(B * self.num_modes, self.num_waypoints, self.in_dim)
+        tokens_expanded = tokens.unsqueeze(1).expand(-1, self.num_modes, -1, -1).reshape(
+            B * self.num_modes, tokens.shape[1], self.in_dim
+        )
+
+        attn_out, _ = self.cross_attn(query=queries_flat, key=tokens_expanded, value=tokens_expanded)
+        h = self.norm(queries_flat + attn_out)
+
+        wps = self.traj_mlp(h).view(B, self.num_modes, self.num_waypoints, 2)
+        h_per_mode = h.view(B, self.num_modes, self.num_waypoints * self.in_dim)
+        mode_logits = self.mode_scorer(h_per_mode).squeeze(-1)
+
+        if return_all_modes:
+            return wps, mode_logits
+
+        best_mode_idx = torch.argmax(mode_logits, dim=-1)
+        batch_idx = torch.arange(B, device=tokens.device)
+        return wps[batch_idx, best_mode_idx]
+
+
+# Maintain alias for backward compatibility
+TrajectoryDecoder = MultimodalTrajectoryDecoder
+
+
+def winner_takes_all_traj_loss(
+    pred_wps: torch.Tensor,
+    pred_logits: torch.Tensor,
+    gt_wps: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    Drive-JEPA / Auto-JEPA Winner-Takes-All Trajectory Loss.
+    Backpropagates coordinate loss strictly through the closest candidate anchor.
+    """
+    B, K, M, _ = pred_wps.shape
+    gt_expanded = gt_wps.unsqueeze(1)  # [B, 1, M, 2]
+    l1_dists = torch.norm(pred_wps - gt_expanded, dim=-1).mean(dim=-1)  # [B, K]
+    best_mode_idx = torch.argmin(l1_dists, dim=1)  # [B]
+    batch_idx = torch.arange(B, device=pred_wps.device)
+
+    wta_loss = l1_dists[batch_idx, best_mode_idx].mean()
+    cls_loss = F.cross_entropy(pred_logits, best_mode_idx)
+    total_traj_loss = wta_loss + 0.5 * cls_loss
+
+    return total_traj_loss, wta_loss, cls_loss
 
 
 # ---------------------------------------------------------------------------
@@ -648,8 +824,8 @@ class LatentWorldModelV2(nn.Module):
     """
     LatentDrive World Model V2:
       1. Frozen VJEPAEncoder (outputs 144 tokens [B, 144, 768] and global [B, 768])
-      2. Trainable TokenPredictor (predicts future tokens [B, 144, 768])
-      3. Trainable TrajectoryDecoder (decodes [B, 3, 2] waypoints from predicted tokens)
+      2. Trainable TokenPredictor or MetaPredictorAC (predicts future tokens [B, 144, 768])
+      3. Trainable MultimodalTrajectoryDecoder (decodes K=6 modes or best waypoint path)
       4. Trainable VelocityProbe (decodes [B, 2] velocity from predicted global vector)
     """
 
@@ -660,20 +836,43 @@ class LatentWorldModelV2(nn.Module):
         predictor_depth: int = 6,
         predictor_heads: int = 12,
         num_waypoints: int = 3,
+        num_modes: int = 6,
+        predictor_type: str = "custom_ac",
+        use_action_cond: bool = True,
+        action_embed_dim: int = 2,
+        asymmetric_stop_grad: bool = True,
         encoder_ckpt: str | None = None,
         load_encoder: bool = True,
     ):
         super().__init__()
+        self.predictor_type = predictor_type
+        self.use_action_cond = use_action_cond
+        self.asymmetric_stop_grad = asymmetric_stop_grad
+
         self.encoder = VJEPAEncoder(ckpt_path=encoder_ckpt) if load_encoder else None
-        self.predictor = TokenPredictor(
-            in_dim=embed_dim,
-            hidden_dim=predictor_hidden_dim,
-            depth=predictor_depth,
-            num_heads=predictor_heads,
-        )
-        self.trajectory_decoder = TrajectoryDecoder(
+
+        if predictor_type == "meta_ac":
+            self.predictor = MetaPredictorAC(
+                in_dim=embed_dim,
+                hidden_dim=predictor_hidden_dim,
+                depth=predictor_depth,
+                num_heads=predictor_heads,
+                action_embed_dim=action_embed_dim,
+            )
+        else:
+            self.predictor = TokenPredictor(
+                in_dim=embed_dim,
+                hidden_dim=predictor_hidden_dim,
+                depth=predictor_depth,
+                num_heads=predictor_heads,
+                use_action_cond=use_action_cond,
+                action_embed_dim=action_embed_dim,
+            )
+
+        self.trajectory_decoder = MultimodalTrajectoryDecoder(
             in_dim=embed_dim,
             num_waypoints=num_waypoints,
+            num_modes=num_modes,
         )
         self.velocity_probe = VelocityProbe(
             in_dim=embed_dim,
@@ -682,39 +881,54 @@ class LatentWorldModelV2(nn.Module):
     def forward_from_tokens(
         self,
         tokens_past: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        actions: torch.Tensor | None = None,
+        return_all_modes: bool = False,
+    ):
         """
         Fast forward path directly operating on pre-extracted cached tokens.
         Args:
             tokens_past: [B, 144, 768]
+            actions: [B, 2] or None
+            return_all_modes: if True, returns mode_logits as 4th element
         Returns:
             tokens_pred:    [B, 144, 768]
-            waypoints_pred: [B, 3, 2]
+            waypoints_pred: [B, 3, 2] (or [B, K, 3, 2] if return_all_modes)
             velocity_pred:  [B, 2]
+            (optional) mode_logits: [B, K]
         """
-        tokens_pred = self.predictor(tokens_past)
-        waypoints_pred = self.trajectory_decoder(tokens_pred)
-        z_pred_pooled = tokens_pred.mean(dim=1)
-        velocity_pred = self.velocity_probe(z_pred_pooled)
-        return tokens_pred, waypoints_pred, velocity_pred
+        tokens_pred = self.predictor(tokens_past, actions=actions)
+        dec_tokens = tokens_pred.detach() if self.asymmetric_stop_grad else tokens_pred
+
+        if return_all_modes:
+            waypoints_pred, mode_logits = self.trajectory_decoder(dec_tokens, return_all_modes=True)
+            z_pred_pooled = dec_tokens.mean(dim=1)
+            velocity_pred = self.velocity_probe(z_pred_pooled)
+            return tokens_pred, waypoints_pred, velocity_pred, mode_logits
+        else:
+            waypoints_pred = self.trajectory_decoder(dec_tokens, return_all_modes=False)
+            z_pred_pooled = dec_tokens.mean(dim=1)
+            velocity_pred = self.velocity_probe(z_pred_pooled)
+            return tokens_pred, waypoints_pred, velocity_pred
 
     def forward(
         self,
         past_clip: torch.Tensor,
         future_clip: torch.Tensor,
+        actions: torch.Tensor | None = None,
     ):
         """
         End-to-end forward from video clips.
         Args:
             past_clip:   [B, 8, 3, 384, 384]
             future_clip: [B, 8, 3, 384, 384]
+            actions:     [B, 2] optional vehicle actions
         """
         with torch.no_grad():
             tokens_past, z_past = self.encoder.forward_tokens(past_clip, pool_spatial=True)
             tokens_future, z_future = self.encoder.forward_tokens(future_clip, pool_spatial=True)
 
-        tokens_pred, waypoints_pred, velocity_pred = self.forward_from_tokens(tokens_past)
-        return tokens_past, tokens_pred, tokens_future, waypoints_pred, velocity_pred
+        res = self.forward_from_tokens(tokens_past, actions=actions)
+        return (tokens_past, res[0], tokens_future, res[1], res[2])
 
     def trainable_parameters(self):
         """Returns all trainable parameters (predictor + decoders)."""
@@ -781,6 +995,10 @@ def load_token_world_model(
         predictor_depth=pred_cfg.depth,
         predictor_heads=pred_cfg.num_heads,
         num_waypoints=dec_cfg.num_queries,
+        num_modes=getattr(dec_cfg, "num_modes", 6),
+        predictor_type=getattr(pred_cfg, "predictor_type", "custom_ac"),
+        use_action_cond=getattr(pred_cfg, "use_action_cond", True),
+        action_embed_dim=getattr(pred_cfg, "action_embed_dim", 2),
         load_encoder=load_encoder,
     )
     if "predictor" in ckpt:
@@ -811,6 +1029,7 @@ if __name__ == "__main__":
     print(f"Device: {device}")
 
     model = LatentWorldModel().to(device)
+    model.eval()
 
     print(f"\nTotal parameters   : {model.num_total_params():,}")
     print(f"Trainable (predictor): {model.num_trainable_params():,}")
@@ -832,5 +1051,44 @@ if __name__ == "__main__":
 
     # Check cosine similarity between pred and future (random weights → ~0)
     cos = torch.nn.functional.cosine_similarity(z_pred, z_future).mean().item()
-    print(f"\nCosine similarity (random weights, expect ~0): {cos:.4f}")
-    print("\n✅  model.py sanity check PASSED")
+    print(f"\nCosine similarity: {cos:.4f}")
+
+    print("\n--- Testing LatentWorldModelV2 (Candidate A: custom_ac) ---")
+    model_v2_custom = LatentWorldModelV2(
+        embed_dim=768,
+        predictor_hidden_dim=384,
+        predictor_depth=6,
+        predictor_heads=12,
+        predictor_type="custom_ac",
+        use_action_cond=True,
+        load_encoder=False,
+    ).to(device)
+    model_v2_custom.eval()
+
+    dummy_tokens = torch.randn(2, 144, 768, device=device)
+    dummy_actions = torch.randn(2, 2, device=device)
+    with torch.no_grad():
+        out_tokens, out_wps, out_vel, out_logits = model_v2_custom.forward_from_tokens(
+            dummy_tokens, actions=dummy_actions, return_all_modes=True
+        )
+    print(f"  Custom AC Token out: {list(out_tokens.shape)}, Waypoints: {list(out_wps.shape)}, Vel: {list(out_vel.shape)}, Modes: {list(out_logits.shape)}")
+
+    print("\n--- Testing LatentWorldModelV2 (Candidate B: meta_ac) ---")
+    model_v2_meta = LatentWorldModelV2(
+        embed_dim=768,
+        predictor_hidden_dim=384,
+        predictor_depth=6,
+        predictor_heads=12,
+        predictor_type="meta_ac",
+        use_action_cond=True,
+        load_encoder=False,
+    ).to(device)
+    model_v2_meta.eval()
+
+    with torch.no_grad():
+        out_tokens_m, out_wps_m, out_vel_m, out_logits_m = model_v2_meta.forward_from_tokens(
+            dummy_tokens, actions=dummy_actions, return_all_modes=True
+        )
+    print(f"  Meta AC Token out: {list(out_tokens_m.shape)}, Waypoints: {list(out_wps_m.shape)}, Vel: {list(out_vel_m.shape)}, Modes: {list(out_logits_m.shape)}")
+
+    print("\n✅  All model.py sanity checks PASSED")

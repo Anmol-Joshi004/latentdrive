@@ -56,6 +56,10 @@ class TokenPredictorConfig:
     grid_size: int = 6
     grid_depth: int = 4
     dropout: float = 0.0
+    # Action Conditioning & Predictor Engine Selection
+    predictor_type: str = "custom_ac"  # "custom_ac" (ours) or "meta_ac" (official V-JEPA 2-AC)
+    use_action_cond: bool = True
+    action_embed_dim: int = 2          # [v_x (speed), omega_z (yaw rate)]
 
     @property
     def num_tokens(self) -> int:
@@ -75,12 +79,42 @@ class TrajectoryDecoderConfig:
     in_dim: int = 768
     num_queries: int = 3
     horizon_seconds: float = 1.5
+    # Multimodal proposals (Drive-JEPA / Auto-JEPA standard)
+    num_modes: int = 6
+    use_multimodal: bool = True
 
     def to_dict(self) -> dict:
         return asdict(self)
 
     @classmethod
     def from_dict(cls, data: dict) -> "TrajectoryDecoderConfig":
+        return _from_dict(cls, data)
+
+
+@dataclass
+class TrainingLossConfig:
+    """Consolidated loss and optimization hyperparameters synthesized from Auto-JEPA, WA-JEPA, and V-JEPA 2-AC."""
+    lr: float = 1.5e-4
+    warmup_epochs: int = 3
+    weight_decay: float = 0.04
+    # Auto-JEPA compound intent loss
+    lambda_feat: float = 0.1
+    lambda_cos: float = 2.0
+    lambda_nce: float = 1.0
+    nce_temp: float = 0.07
+    # WA-JEPA change-magnitude ratio regularizer & gradient isolation
+    lambda_change_mag: float = 0.5
+    asymmetric_stop_grad: bool = True
+    # Downstream decoder probes
+    lambda_traj: float = 1.0
+    lambda_vel: float = 0.5
+    normalize_reps: bool = True
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "TrainingLossConfig":
         return _from_dict(cls, data)
 
 

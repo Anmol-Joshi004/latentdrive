@@ -28,6 +28,7 @@ import os
 import sys
 import csv
 import time
+import math
 import warnings
 import argparse
 
@@ -50,13 +51,16 @@ warnings.filterwarnings("ignore", message="enable_nested_tensor")
 # Local imports
 # ---------------------------------------------------------------------------
 from src.dataset import NuScenesLatentDataset
-from src.config import TokenPredictorConfig, TrajectoryDecoderConfig
+from src.config import TokenPredictorConfig, TrajectoryDecoderConfig, TrainingLossConfig
 from src.model import (
     LatentWorldModel,
     TokenPredictor,
+    MetaPredictorAC,
+    MultimodalTrajectoryDecoder,
     TrajectoryDecoder,
     VelocityProbe,
     LatentWorldModelV2,
+    winner_takes_all_traj_loss,
     token_model_checkpoint_payload,
 )
 from src.regularizer import SigReg
@@ -108,24 +112,33 @@ class Config:
     dropout       = 0.1
 
     # Token Predictor & Decoder Architecture (Step 1 & 2)
+    predictor_type       = "custom_ac"  # "custom_ac" (ours) or "meta_ac" (official V-JEPA 2-AC)
+    use_action_cond      = True
+    action_embed_dim     = 2            # [v_x, omega_z]
     predictor_hidden_dim = 384
     predictor_depth      = 6
     predictor_heads      = 12
     num_waypoints        = 3
+    num_modes            = 6            # Multimodal trajectory modes (Drive-JEPA / Auto-JEPA)
+    asymmetric_stop_grad = True         # WA-JEPA gradient isolation
 
-    # Training
+    # Training & Hyperparameters (Auto-JEPA / WA-JEPA / V-JEPA 2-AC synthesis)
     epochs        = 30
     batch_size    = 64
-    lr            = 3e-4
-    weight_decay  = 1e-4
+    lr            = 1.5e-4              # Tuned rate (Auto-JEPA / WA-JEPA range)
+    warmup_epochs = 3
+    weight_decay  = 0.04                # Meta V-JEPA 2 / Auto-JEPA standard
     num_workers   = 0
 
-    # Multi-Task Compound Loss Scaling
-    lambda_token  = 1.0    # Smooth L1 on 144 spatio-temporal tokens
-    lambda_var    = 0.1    # Spatial variance hinge regularizer
-    lambda_traj   = 1.0    # Smooth L1 on metric physical waypoints
-    lambda_vel    = 0.5    # MSE on velocity [v_x, omega_z]
-    target_std    = 0.05
+    # Compound Loss Scaling (Auto-JEPA + WA-JEPA + Drive-JEPA)
+    lambda_feat       = 0.1             # Auto-JEPA Eq 8/12: feature Smooth L1
+    lambda_cos        = 2.0             # Auto-JEPA Eq 9/12: token-wise cosine alignment
+    lambda_nce        = 1.0             # Auto-JEPA Eq 11/12: batch-level InfoNCE contrastive
+    nce_temp          = 0.07            # Auto-JEPA InfoNCE temperature tau
+    lambda_change_mag = 0.5             # WA-JEPA Eq 25: change-magnitude regularizer |R_Delta - 1|
+    lambda_traj       = 1.0             # Drive-JEPA: Winner-Takes-All trajectory loss
+    lambda_vel        = 0.5             # Velocity probe MSE
+    target_std        = 0.05
 
     # Legacy 1-vector flags
     split_mode    = "three_way"
@@ -415,7 +428,7 @@ def train_token_world_model_v2(cfg: Config, resume_from: str | None = None):
     print(f"  Predictor Arch   : ViT (6 layers, d_model=384, heads=12, 144 tokens, 3D sincos PE)")
     print(f"  Trajectory Dec   : Cross-Attn Query Decoder (K=3 waypoints at 0.5s, 1.0s, 1.5s)")
     print(f"  Velocity Probe   : MLP (speed v_x + steering yaw rate omega_z)")
-    print(f"  Compound Loss    : 1.0*SmoothL1(tokens) + {cfg.lambda_var}*VarLoss + {cfg.lambda_traj}*SmoothL1(traj) + {cfg.lambda_vel}*MSE(vel)")
+    print(f"  Compound Loss    : {cfg.lambda_feat}*Feat + {cfg.lambda_cos}*Cos + {cfg.lambda_nce}*InfoNCE + {cfg.lambda_change_mag}*ChangeMag + {cfg.lambda_traj}*WTA_Traj + {cfg.lambda_vel}*MSE(vel)")
 
     # 1. Load or Generate 144-Token Cache
     if not os.path.exists(cfg.token_cache_path):
@@ -508,34 +521,42 @@ def train_token_world_model_v2(cfg: Config, resume_from: str | None = None):
     print(f"  Inner-Val Batches: {len(val_loader)} ({len(val_ds)} samples)")
 
     # 3. Model Architecture Instantiation
-    predictor = TokenPredictor(
-        in_dim=cfg.embed_dim,
-        hidden_dim=cfg.predictor_hidden_dim,
-        depth=cfg.predictor_depth,
-        num_heads=cfg.predictor_heads,
-    ).to(device)
-
-    trajectory_decoder = TrajectoryDecoder(
-        in_dim=cfg.embed_dim,
+    model = LatentWorldModelV2(
+        embed_dim=cfg.embed_dim,
+        predictor_hidden_dim=cfg.predictor_hidden_dim,
+        predictor_depth=cfg.predictor_depth,
+        predictor_heads=cfg.predictor_heads,
         num_waypoints=cfg.num_waypoints,
+        num_modes=cfg.num_modes,
+        predictor_type=cfg.predictor_type,
+        use_action_cond=cfg.use_action_cond,
+        action_embed_dim=cfg.action_embed_dim,
+        asymmetric_stop_grad=cfg.asymmetric_stop_grad,
+        load_encoder=False,
     ).to(device)
 
-    velocity_probe = VelocityProbe(
-        in_dim=cfg.embed_dim,
-    ).to(device)
+    trainable_params = model.trainable_parameters()
 
-    trainable_params = list(predictor.parameters()) + \
-                       list(trajectory_decoder.parameters()) + \
-                       list(velocity_probe.parameters())
-
-    print(f"\n[Model Parameters]")
-    print(f"  TokenPredictor     : {sum(p.numel() for p in predictor.parameters()):,} params")
-    print(f"  TrajectoryDecoder  : {sum(p.numel() for p in trajectory_decoder.parameters()):,} params")
-    print(f"  VelocityProbe      : {sum(p.numel() for p in velocity_probe.parameters()):,} params")
-    print(f"  Total Trainable    : {sum(p.numel() for p in trainable_params):,} params")
+    print(f"\n[Model Architecture & Strategy]")
+    print(f"  Predictor Engine   : {cfg.predictor_type.upper()} ({sum(p.numel() for p in model.predictor.parameters()):,} params)")
+    print(f"  Trajectory Decoder : Multimodal (K={cfg.num_modes} modes, {sum(p.numel() for p in model.trajectory_decoder.parameters()):,} params)")
+    print(f"  Velocity Probe     : Linear Probe ({sum(p.numel() for p in model.velocity_probe.parameters()):,} params)")
+    print(f"  Total Trainable    : {sum(p.numel() for p in trainable_params):,} params ({sum(p.numel() for p in trainable_params)*4/(1024**2):.2f} MB FP32)")
+    print(f"  Action Conditioned : {cfg.use_action_cond} ([v_x, omega_z])")
+    print(f"  Gradient Isolation : {cfg.asymmetric_stop_grad} (WA-JEPA stop-gradient)")
 
     optimizer = torch.optim.AdamW(trainable_params, lr=cfg.lr, weight_decay=cfg.weight_decay)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=cfg.epochs, eta_min=cfg.lr * 0.05)
+
+    # Cosine learning rate scheduler with linear warmup
+    def get_cosine_warmup_scheduler(optimizer, warmup_epochs, total_epochs, min_lr_ratio=0.05):
+        def lr_lambda(ep):
+            if ep < warmup_epochs:
+                return float(ep + 1) / float(max(1, warmup_epochs))
+            progress = float(ep - warmup_epochs) / float(max(1, total_epochs - warmup_epochs))
+            return max(min_lr_ratio, 0.5 * (1.0 + math.cos(math.pi * progress)))
+        return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+
+    scheduler = get_cosine_warmup_scheduler(optimizer, cfg.warmup_epochs, cfg.epochs)
 
     # 4. Compute Validation Baselines for benchmark context
     val_past_f   = tokens_past[val_mask].float()
@@ -568,26 +589,24 @@ def train_token_world_model_v2(cfg: Config, resume_from: str | None = None):
     log_csv = os.path.join(_PROJECT_ROOT, "results", "training_log_token_v2.csv")
     with open(log_csv, "w", newline="") as f:
         writer_csv = csv.DictWriter(f, fieldnames=[
-            "epoch", "train_loss", "val_loss", "val_token_r2", "val_token_mse",
-            "val_ade", "val_fde", "val_vel_mse", "lr", "time_s"
+            "epoch", "train_loss", "val_loss", "val_token_r2", "val_cos_sim", "val_r_delta",
+            "val_ade", "val_oracle_ade", "val_fde", "val_vel_mse", "lr", "time_s"
         ])
         writer_csv.writeheader()
 
     best_val_ade = float("inf")
     best_val_r2 = -float("inf")
 
-    print(f"\n[Training Loop — {cfg.epochs} Epochs]\n")
-    print(f"{'Epoch':>5} | {'TrLoss':>7} | {'ValLoss':>7} | {'Token R²':>9} | {'Copy R²':>8} | "
-          f"{'ADE (m)':>7} | {'CV ADE':>7} | {'FDE (m)':>7} | {'CV FDE':>7} | {'LR':>8}")
-    print("-" * 96)
+    print(f"\n[Training Loop — {cfg.epochs} Epochs | Engine: {cfg.predictor_type.upper()}]\n")
+    print(f"{'Epoch':>5} | {'TrLoss':>7} | {'ValLoss':>7} | {'Token R²':>9} | {'Cos Sim':>8} | {'R_Δ':>6} | "
+          f"{'ADE(1)':>7} | {'ADE(K)':>7} | {'CV ADE':>7} | {'LR':>8}")
+    print("-" * 105)
 
     t_start = time.time()
 
     for epoch in range(1, cfg.epochs + 1):
         t0 = time.time()
-        predictor.train()
-        trajectory_decoder.train()
-        velocity_probe.train()
+        model.train()
 
         total_loss_sum = 0.0
         n_samples = 0
@@ -600,21 +619,47 @@ def train_token_world_model_v2(cfg: Config, resume_from: str | None = None):
             b_yaw  = b_yaw.to(device)
             B = b_past.shape[0]
 
-            pred_tokens = predictor(b_past)
-            pred_wps    = trajectory_decoder(pred_tokens)
-            z_pred_pool = pred_tokens.mean(dim=1)
-            pred_vel    = velocity_probe(z_pred_pool)
-            gt_vel      = torch.stack([b_spd, b_yaw], dim=-1)
+            actions = torch.stack([b_spd, b_yaw], dim=-1) if cfg.use_action_cond else None
 
-            loss_token = F.smooth_l1_loss(pred_tokens, b_fut, beta=1.0)
-            loss_var   = token_variance_loss(pred_tokens, target_std=cfg.target_std)
-            loss_traj  = F.smooth_l1_loss(pred_wps, b_wps, beta=0.1)
-            loss_vel   = F.mse_loss(pred_vel, gt_vel)
+            pred_tokens, pred_wps, pred_vel, mode_logits = model.forward_from_tokens(
+                b_past, actions=actions, return_all_modes=True
+            )
 
-            loss_total = cfg.lambda_token * loss_token + \
-                         cfg.lambda_var   * loss_var + \
-                         cfg.lambda_traj  * loss_traj + \
-                         cfg.lambda_vel   * loss_vel
+            # 1. Feature alignment loss (Auto-JEPA Eq 8)
+            norm_pred = F.layer_norm(pred_tokens, (pred_tokens.size(-1),))
+            norm_target = F.layer_norm(b_fut, (b_fut.size(-1),))
+            loss_feat = F.smooth_l1_loss(norm_pred, norm_target, beta=1.0)
+
+            # 2. Token-wise cosine alignment loss (Auto-JEPA Eq 9)
+            cos_sim = F.cosine_similarity(pred_tokens, b_fut, dim=-1)
+            loss_cos = (1.0 - cos_sim).mean()
+
+            # 3. Batch-level InfoNCE contrastive loss (Auto-JEPA Eq 11)
+            q_vec = F.normalize(pred_tokens.flatten(1), p=2, dim=-1)
+            k_vec = F.normalize(b_fut.flatten(1), p=2, dim=-1)
+            nce_logits = torch.matmul(q_vec, k_vec.T) / cfg.nce_temp
+            labels = torch.arange(B, device=device)
+            loss_nce = F.cross_entropy(nce_logits, labels)
+
+            # 4. Change-Magnitude Ratio Regularizer (WA-JEPA Eq 25)
+            delta_pred = torch.norm(pred_tokens - b_past, dim=-1).mean()
+            delta_true = torch.norm(b_fut - b_past, dim=-1).mean()
+            r_delta = delta_pred / (delta_true + 1e-6)
+            loss_change_mag = torch.abs(r_delta - 1.0)
+
+            # 5. Multimodal Winner-Takes-All Trajectory Loss (Drive-JEPA)
+            loss_traj, wta_loss, cls_loss = winner_takes_all_traj_loss(pred_wps, mode_logits, b_wps)
+
+            # 6. Velocity Probe Loss
+            gt_vel = torch.stack([b_spd, b_yaw], dim=-1)
+            loss_vel = F.mse_loss(pred_vel, gt_vel)
+
+            loss_total = cfg.lambda_feat * loss_feat + \
+                         cfg.lambda_cos  * loss_cos + \
+                         cfg.lambda_nce  * loss_nce + \
+                         cfg.lambda_change_mag * loss_change_mag + \
+                         cfg.lambda_traj * loss_traj + \
+                         cfg.lambda_vel  * loss_vel
 
             optimizer.zero_grad()
             loss_total.backward()
@@ -628,14 +673,14 @@ def train_token_world_model_v2(cfg: Config, resume_from: str | None = None):
         train_loss = total_loss_sum / max(n_samples, 1)
 
         # Validation Evaluation
-        predictor.eval()
-        trajectory_decoder.eval()
-        velocity_probe.eval()
+        model.eval()
 
         val_loss_sum = 0.0
         val_pred_tokens_list = []
         val_fut_tokens_list  = []
-        val_pred_wps_list    = []
+        val_past_tokens_list = []
+        val_pred_wps_top1_list = []
+        val_pred_wps_oracle_list = []
         val_gt_wps_list      = []
         val_pred_vel_list    = []
         val_gt_vel_list      = []
@@ -649,66 +694,108 @@ def train_token_world_model_v2(cfg: Config, resume_from: str | None = None):
                 b_yaw  = b_yaw.to(device)
                 B = b_past.shape[0]
 
-                pred_tokens = predictor(b_past)
-                pred_wps    = trajectory_decoder(pred_tokens)
-                z_pred_pool = pred_tokens.mean(dim=1)
-                pred_vel    = velocity_probe(z_pred_pool)
-                gt_vel      = torch.stack([b_spd, b_yaw], dim=-1)
+                actions = torch.stack([b_spd, b_yaw], dim=-1) if cfg.use_action_cond else None
 
-                loss_token = F.smooth_l1_loss(pred_tokens, b_fut, beta=1.0)
-                loss_var   = token_variance_loss(pred_tokens, target_std=cfg.target_std)
-                loss_traj  = F.smooth_l1_loss(pred_wps, b_wps, beta=0.1)
-                loss_vel   = F.mse_loss(pred_vel, gt_vel)
+                pred_tokens, pred_wps, pred_vel, mode_logits = model.forward_from_tokens(
+                    b_past, actions=actions, return_all_modes=True
+                )
 
-                loss_total = cfg.lambda_token * loss_token + \
-                             cfg.lambda_var   * loss_var + \
-                             cfg.lambda_traj  * loss_traj + \
-                             cfg.lambda_vel   * loss_vel
+                # Auto-JEPA & WA-JEPA validation loss
+                norm_pred = F.layer_norm(pred_tokens, (pred_tokens.size(-1),))
+                norm_target = F.layer_norm(b_fut, (b_fut.size(-1),))
+                loss_feat = F.smooth_l1_loss(norm_pred, norm_target, beta=1.0)
+                cos_sim = F.cosine_similarity(pred_tokens, b_fut, dim=-1)
+                loss_cos = (1.0 - cos_sim).mean()
+
+                q_vec = F.normalize(pred_tokens.flatten(1), p=2, dim=-1)
+                k_vec = F.normalize(b_fut.flatten(1), p=2, dim=-1)
+                nce_logits = torch.matmul(q_vec, k_vec.T) / cfg.nce_temp
+                labels = torch.arange(B, device=device)
+                loss_nce = F.cross_entropy(nce_logits, labels)
+
+                delta_pred = torch.norm(pred_tokens - b_past, dim=-1).mean()
+                delta_true = torch.norm(b_fut - b_past, dim=-1).mean()
+                r_delta = delta_pred / (delta_true + 1e-6)
+                loss_change_mag = torch.abs(r_delta - 1.0)
+
+                loss_traj, wta_loss, cls_loss = winner_takes_all_traj_loss(pred_wps, mode_logits, b_wps)
+                gt_vel = torch.stack([b_spd, b_yaw], dim=-1)
+                loss_vel = F.mse_loss(pred_vel, gt_vel)
+
+                loss_total = cfg.lambda_feat * loss_feat + \
+                             cfg.lambda_cos  * loss_cos + \
+                             cfg.lambda_nce  * loss_nce + \
+                             cfg.lambda_change_mag * loss_change_mag + \
+                             cfg.lambda_traj * loss_traj + \
+                             cfg.lambda_vel  * loss_vel
 
                 val_loss_sum += loss_total.item() * B
+
+                # Top-1 Most Confident Mode
+                best_mode = torch.argmax(mode_logits, dim=-1)
+                batch_idx = torch.arange(B, device=device)
+                top1_wps = pred_wps[batch_idx, best_mode]
+
+                # Best-of-K Oracle Mode
+                l1_dists = torch.norm(pred_wps - b_wps.unsqueeze(1), dim=-1).mean(dim=-1)
+                oracle_mode = torch.argmin(l1_dists, dim=1)
+                oracle_wps = pred_wps[batch_idx, oracle_mode]
+
                 val_pred_tokens_list.append(pred_tokens.cpu())
                 val_fut_tokens_list.append(b_fut.cpu())
-                val_pred_wps_list.append(pred_wps.cpu())
+                val_past_tokens_list.append(b_past.cpu())
+                val_pred_wps_top1_list.append(top1_wps.cpu())
+                val_pred_wps_oracle_list.append(oracle_wps.cpu())
                 val_gt_wps_list.append(b_wps.cpu())
                 val_pred_vel_list.append(pred_vel.cpu())
                 val_gt_vel_list.append(gt_vel.cpu())
 
         val_pred_tokens = torch.cat(val_pred_tokens_list, dim=0)
         val_fut_tokens  = torch.cat(val_fut_tokens_list, dim=0)
-        val_pred_wps    = torch.cat(val_pred_wps_list, dim=0)
+        val_past_tokens = torch.cat(val_past_tokens_list, dim=0)
+        val_wps_top1    = torch.cat(val_pred_wps_top1_list, dim=0)
+        val_wps_oracle  = torch.cat(val_pred_wps_oracle_list, dim=0)
         val_gt_wps      = torch.cat(val_gt_wps_list, dim=0)
         val_pred_vel    = torch.cat(val_pred_vel_list, dim=0)
         val_gt_vel      = torch.cat(val_gt_vel_list, dim=0)
 
         val_loss = val_loss_sum / max(len(val_ds), 1)
         val_token_r2  = token_r2_score(val_pred_tokens, val_fut_tokens, mu=mu_tokens_train.cpu())
-        val_token_mse = token_mse_error(val_pred_tokens, val_fut_tokens)
-        val_ade       = compute_ade(val_pred_wps, val_gt_wps)
-        val_fde       = compute_fde(val_pred_wps, val_gt_wps)
-        val_vel_mse   = F.mse_loss(val_pred_vel, val_gt_vel).item()
+        val_cos_sim   = F.cosine_similarity(val_pred_tokens, val_fut_tokens, dim=-1).mean().item()
+
+        d_p = torch.norm(val_pred_tokens - val_past_tokens, dim=-1).mean().item()
+        d_t = torch.norm(val_fut_tokens - val_past_tokens, dim=-1).mean().item()
+        val_r_delta   = d_p / max(d_t, 1e-6)
+
+        val_ade        = compute_ade(val_wps_top1, val_gt_wps)
+        val_oracle_ade = compute_ade(val_wps_oracle, val_gt_wps)
+        val_fde        = compute_fde(val_wps_top1, val_gt_wps)
+        val_vel_mse    = F.mse_loss(val_pred_vel, val_gt_vel).item()
 
         elapsed = time.time() - t0
         current_lr = scheduler.get_last_lr()[0]
 
         print(
-            f"{epoch:>5} | {train_loss:>7.4f} | {val_loss:>7.4f} | {val_token_r2:>9.4f} | {b_copy_r2:>8.4f} | "
-            f"{val_ade:>7.2f} | {b_cv_ade:>7.2f} | {val_fde:>7.2f} | {b_cv_fde:>7.2f} | {current_lr:.1e}",
+            f"{epoch:>5} | {train_loss:>7.4f} | {val_loss:>7.4f} | {val_token_r2:>9.4f} | {val_cos_sim:>8.4f} | {val_r_delta:>6.2f} | "
+            f"{val_ade:>7.2f} | {val_oracle_ade:>7.2f} | {b_cv_ade:>7.2f} | {current_lr:.1e}",
             flush=True,
         )
 
         # Log CSV
         with open(log_csv, "a", newline="") as f:
             writer_csv = csv.DictWriter(f, fieldnames=[
-                "epoch", "train_loss", "val_loss", "val_token_r2", "val_token_mse",
-                "val_ade", "val_fde", "val_vel_mse", "lr", "time_s"
+                "epoch", "train_loss", "val_loss", "val_token_r2", "val_cos_sim", "val_r_delta",
+                "val_ade", "val_oracle_ade", "val_fde", "val_vel_mse", "lr", "time_s"
             ])
             writer_csv.writerow({
                 "epoch": epoch,
                 "train_loss": train_loss,
                 "val_loss": val_loss,
                 "val_token_r2": val_token_r2,
-                "val_token_mse": val_token_mse,
+                "val_cos_sim": val_cos_sim,
+                "val_r_delta": val_r_delta,
                 "val_ade": val_ade,
+                "val_oracle_ade": val_oracle_ade,
                 "val_fde": val_fde,
                 "val_vel_mse": val_vel_mse,
                 "lr": current_lr,
@@ -719,12 +806,14 @@ def train_token_world_model_v2(cfg: Config, resume_from: str | None = None):
         writer.add_scalar("loss/train", train_loss, epoch)
         writer.add_scalar("loss/val", val_loss, epoch)
         writer.add_scalar("token/val_r2", val_token_r2, epoch)
-        writer.add_scalar("token/val_mse", val_token_mse, epoch)
-        writer.add_scalar("trajectory/val_ade", val_ade, epoch)
+        writer.add_scalar("token/val_cos_sim", val_cos_sim, epoch)
+        writer.add_scalar("token/val_r_delta", val_r_delta, epoch)
+        writer.add_scalar("trajectory/val_ade_top1", val_ade, epoch)
+        writer.add_scalar("trajectory/val_ade_oracle", val_oracle_ade, epoch)
         writer.add_scalar("trajectory/val_fde", val_fde, epoch)
         writer.add_scalar("velocity/val_mse", val_vel_mse, epoch)
 
-        # Save Best Checkpoint (based on validation ADE / R2)
+        # Save Best Checkpoint (based on validation Top-1 ADE or R2)
         is_best = (val_ade < best_val_ade) or (val_token_r2 > best_val_r2)
         if is_best:
             if val_ade < best_val_ade: best_val_ade = val_ade
@@ -736,36 +825,38 @@ def train_token_world_model_v2(cfg: Config, resume_from: str | None = None):
                 hidden_dim=cfg.predictor_hidden_dim,
                 depth=cfg.predictor_depth,
                 num_heads=cfg.predictor_heads,
+                predictor_type=cfg.predictor_type,
+                use_action_cond=cfg.use_action_cond,
+                action_embed_dim=cfg.action_embed_dim,
             )
             dec_cfg = TrajectoryDecoderConfig(
                 in_dim=cfg.embed_dim,
                 num_queries=cfg.num_waypoints,
-                horizon_seconds=cfg.horizon_s,
+                horizon_seconds=horizon_s,
+                num_modes=cfg.num_modes,
+                use_multimodal=True,
             )
-            payload = {
-                "epoch": epoch,
-                "model_type": "token_v2",
-                "predictor": predictor.state_dict(),
-                "trajectory_decoder": trajectory_decoder.state_dict(),
-                "velocity_probe": velocity_probe.state_dict(),
-                "token_predictor_config": pred_cfg.to_dict(),
-                "trajectory_decoder_config": dec_cfg.to_dict(),
-                "metrics": {
+            payload = token_model_checkpoint_payload(
+                model=model,
+                predictor_cfg=pred_cfg,
+                decoder_cfg=dec_cfg,
+                epoch=epoch,
+                metrics={
                     "val_loss": val_loss,
                     "val_token_r2": val_token_r2,
-                    "val_token_mse": val_token_mse,
+                    "val_cos_sim": val_cos_sim,
+                    "val_r_delta": val_r_delta,
                     "val_ade": val_ade,
+                    "val_oracle_ade": val_oracle_ade,
                     "val_fde": val_fde,
                     "val_vel_mse": val_vel_mse,
                 },
-                "config": {
-                    "embed_dim": cfg.embed_dim,
-                    "predictor_hidden_dim": cfg.predictor_hidden_dim,
-                    "predictor_depth": cfg.predictor_depth,
-                    "predictor_heads": cfg.predictor_heads,
-                    "num_waypoints": cfg.num_waypoints,
-                },
-            }
+                run_info={
+                    "model_type": "token_v2",
+                    "predictor_type": cfg.predictor_type,
+                    "use_action_cond": cfg.use_action_cond,
+                }
+            )
             torch.save(payload, best_ckpt_path)
 
     total_time = time.time() - t_start
@@ -978,12 +1069,14 @@ if __name__ == "__main__":
     parser.add_argument("--split_mode", type=str, default="standard", choices=["standard", "three_way"], help="Partition strategy: standard (0-7 train, 8-9 val) or three_way (0-6 train, 7 val, 8-9 test)")
     parser.add_argument("--use_sweeps", action=argparse.BooleanOptionalAction, default=True, help="Use dense sweeps")
     parser.add_argument("--model_type", type=str, default="token_v2", choices=["token_v2", "single_vector"], help="Model architecture type: token_v2 (Roadmap Steps 1 & 2) or single_vector (legacy)")
+    parser.add_argument("--predictor_type", type=str, default=None, choices=["custom_ac", "meta_ac"], help="Predictor architecture engine: custom_ac (Candidate A) or meta_ac (Candidate B - Meta V-JEPA 2-AC)")
     parser.add_argument("--token_cache_path", type=str, default=None, help="Path to 144-token cache file (.pt)")
     parser.add_argument("--resume", type=str, default=None, help="Path to checkpoint to resume training from")
     args = parser.parse_args()
 
     cfg = Config()
     if args.model_type is not None: cfg.model_type = args.model_type
+    if args.predictor_type is not None: cfg.predictor_type = args.predictor_type
     if args.token_cache_path is not None: cfg.token_cache_path = args.token_cache_path
     if args.data_root  is not None: cfg.data_root  = args.data_root
     if args.version    is not None: cfg.version    = args.version

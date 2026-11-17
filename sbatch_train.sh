@@ -41,12 +41,13 @@ fi
 # Print GPU status
 nvidia-smi
 
+PREDICTOR_TYPE="${PREDICTOR_TYPE:-custom_ac}"  # "custom_ac" (ours) or "meta_ac" (official Meta V-JEPA 2-AC)
 TOKEN_CACHE="${WORK_DIR}/data/tokens_144_cache_255scenes.pt"
 
 # Roadmap Step 1: Pre-extract 144 spatio-temporal tokens & physical waypoints at 1.5s horizon
 if [ ! -f "${TOKEN_CACHE}" ]; then
     echo "================================================================="
-    echo "  [Roadmap Step 1] Extracting 144 tokens & 1.5s waypoints across 255 scenes..."
+    echo "  [Roadmap Step 1] Extracting 144 tokens & 1.5s waypoints across scenes..."
     echo "================================================================="
     python scripts/extract_tokens_255.py \
         --dataroot "${DATA_ROOT}" \
@@ -59,15 +60,17 @@ fi
 # Roadmap Steps 1 & 2: Train TokenPredictor V2 + TrajectoryDecoder + VelocityProbe
 echo "================================================================="
 echo "  [Roadmap Steps 1 & 2] Training Token Predictor & Trajectory Decoder..."
+echo "  Predictor Engine: ${PREDICTOR_TYPE}"
 echo "================================================================="
 python train.py \
     --model_type token_v2 \
+    --predictor_type "${PREDICTOR_TYPE}" \
     --token_cache_path "${TOKEN_CACHE}" \
     --data_root "${DATA_ROOT}" \
     --version v1.0-trainval \
     --epochs 30 \
     --batch_size 64 \
-    --lr 0.0003 \
+    --lr 0.00015 \
     --seed 7
 
 # Run One-Shot Test Set Evaluation on 43 Held-Out Test Scenes

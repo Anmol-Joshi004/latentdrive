@@ -71,6 +71,12 @@ def load_predictor(device):
     if not os.path.exists(CKPT_PATH):
         raise FileNotFoundError(f"Checkpoint not found at: {CKPT_PATH}")
     ckpt = torch.load(CKPT_PATH, map_location="cpu")
+    # If CKPT_PATH is a TokenPredictor checkpoint, fall back to legacy last_model.pt
+    if "input_proj.weight" not in ckpt.get("predictor", {}):
+        last_path = os.path.join(os.path.dirname(CKPT_PATH), "last_model.pt")
+        if os.path.exists(last_path):
+            print(f"[Notice] {CKPT_PATH} is a TokenPredictor checkpoint. Falling back to legacy single-vector checkpoint: {last_path}")
+            ckpt = torch.load(last_path, map_location="cpu")
     model_cfg = ckpt.get("config", {})
     predictor = LatentPredictor(
         embed_dim=model_cfg.get("embed_dim", 768),

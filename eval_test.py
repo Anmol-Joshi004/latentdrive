@@ -18,6 +18,7 @@ import hashlib
 import subprocess
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import numpy as np
 from nuscenes.nuscenes import NuScenes
 
@@ -171,9 +172,22 @@ def evaluate_test_set(
 
         # Inference on Test Set
         with torch.no_grad():
-            te_pred_tokens = predictor(te_past.to(device)).cpu()
-            te_pred_wps    = trajectory_decoder(te_pred_tokens.to(device)).cpu()
-            te_pred_vel    = velocity_probe(te_pred_tokens.mean(dim=1).to(device)).cpu()
+            actions = torch.stack([te_speeds, te_yaw_rates], dim=-1).to(device) if getattr(pred_cfg, "use_action_cond", True) else None
+            res = model_v2.forward_from_tokens(te_past.to(device), actions=actions, return_all_modes=True)
+            te_pred_tokens  = res[0].cpu()
+            te_pred_wps_all = res[1].cpu()
+            te_pred_vel     = res[2].cpu()
+            te_mode_logits  = res[3].cpu()
+
+            # Top-1 Most Confident Mode
+            best_mode = torch.argmax(te_mode_logits, dim=-1)
+            b_idx = torch.arange(len(te_past))
+            te_pred_wps = te_pred_wps_all[b_idx, best_mode]
+
+            # Best-of-K Oracle Mode (Drive-JEPA / Auto-JEPA standard)
+            l1_d = torch.norm(te_pred_wps_all - te_wps.unsqueeze(1), dim=-1).mean(dim=-1)
+            oracle_mode = torch.argmin(l1_d, dim=1)
+            te_pred_wps_oracle = te_pred_wps_all[b_idx, oracle_mode]
 
         # 1. Latent Token Baselines & Model
         # A) Predict-the-Mean
@@ -233,6 +247,13 @@ def evaluate_test_set(
         # LatentDrive Trajectory Decoder (Ours)
         ade_pred = compute_ade(te_pred_wps, te_wps)
         fde_pred = compute_fde(te_pred_wps, te_wps)
+        ade_oracle = compute_ade(te_pred_wps_oracle, te_wps)
+        fde_oracle = compute_fde(te_pred_wps_oracle, te_wps)
+
+        d_p = torch.norm(te_pred_tokens - te_past, dim=-1).mean().item()
+        d_t = torch.norm(te_future - te_past, dim=-1).mean().item()
+        r_delta_pred = d_p / max(d_t, 1e-6)
+        cos_sim_pred = F.cosine_similarity(te_pred_tokens, te_future, dim=-1).mean().item()
 
         # 3. Velocity Probe Evaluation
         gt_speeds = te_speeds.numpy()
@@ -256,7 +277,7 @@ def evaluate_test_set(
         print(f"{'Copy-the-Past (Static)':<28} | {mse_copy:<10.6f} | {l1_copy:<10.6f} | {r2_copy:<10.4f}")
         print(f"{'Scalar Shrinkage (λ*=' + f'{lambda_star:.3f})':<28} | {mse_shrink:<10.6f} | {l1_shrink:<10.6f} | {r2_shrink:<10.4f}")
         print(f"{'Linear Ridge (α=100)':<28} | {mse_ridge:<10.6f} | {'N/A':<10} | {r2_ridge:<10.4f}")
-        print(f"{'TokenPredictor V2 (Ours)':<28} | {mse_pred:<10.6f} | {l1_pred:<10.6f} | {r2_pred:<10.4f}")
+        print(f"{'TokenPredictor (Ours)':<28} | {mse_pred:<10.6f} | {l1_pred:<10.6f} | {r2_pred:<10.4f} (Cos={cos_sim_pred:.3f}, R_Δ={r_delta_pred:.2f})")
         print("-" * 66)
 
         print(f"\n--- 2. METRIC PHYSICAL TRAJECTORY SPACE (K=3 waypoints at 0.5s, 1.0s, 1.5s) ---")
@@ -265,7 +286,8 @@ def evaluate_test_set(
         print(f"{'Static Car (Zero Motion)':<28} | {ade_zero:<14.2f} | {fde_zero:<14.2f}")
         print(f"{'Mean Trajectory':<28} | {ade_mean:<14.2f} | {fde_mean:<14.2f}")
         print(f"{'Constant Velocity (Odometry)':<28} | {ade_cv:<14.2f} | {fde_cv:<14.2f}")
-        print(f"{'TrajectoryDecoder (Ours)':<28} | {ade_pred:<14.2f} | {fde_pred:<14.2f}")
+        print(f"{'Trajectory Top-1 (Ours)':<28} | {ade_pred:<14.2f} | {fde_pred:<14.2f}")
+        print(f"{'Trajectory Best-of-6 (Ours)':<28} | {ade_oracle:<14.2f} | {fde_oracle:<14.2f}")
         print("-" * 62)
 
         print(f"\n--- 3. VEHICLE DYNAMICS PROBE ---")
