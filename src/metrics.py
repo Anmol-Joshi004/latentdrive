@@ -358,6 +358,47 @@ def constant_velocity_trajectory(
     return waypoints
 
 
+def compute_kinematic_anchors(
+    speeds: torch.Tensor,
+    yaw_rates: torch.Tensor,
+    dt: float = 0.5,
+    num_steps: int = 3,
+) -> torch.Tensor:
+    """
+    Computes 6 physical bicycle kinematic anchor trajectories for multi-target distillation:
+      Mode 0: Straight Ahead     (v, 0.0)
+      Mode 1: Gentle Left        (v, +0.08 rad/s)
+      Mode 2: Sharp Left         (v, +0.18 rad/s)
+      Mode 3: Gentle Right       (v, -0.08 rad/s)
+      Mode 4: Sharp Right        (v, -0.18 rad/s)
+      Mode 5: Smooth Brake       (0.5 * v, 0.0)
+    Args:
+        speeds:    [B] forward speed v_x (m/s)
+        yaw_rates: [B] yaw rate omega_z (rad/s)
+        dt:        time step in seconds (0.5s)
+        num_steps: number of future waypoints (3)
+    Returns:
+        anchors:   [B, 6, num_steps, 2] in anchor vehicle body frame
+    """
+    B = speeds.shape[0]
+    device = speeds.device
+    configs = [
+        (1.0, 0.0),    # Mode 0: Nominal straight
+        (1.0, 0.08),   # Mode 1: Gentle left
+        (1.0, 0.18),   # Mode 2: Sharp left
+        (1.0, -0.08),  # Mode 3: Gentle right
+        (1.0, -0.18),  # Mode 4: Sharp right
+        (0.5, 0.0),    # Mode 5: Smooth brake
+    ]
+    anchors = torch.zeros(B, len(configs), num_steps, 2, device=device)
+    for m, (s_mult, yaw_offset) in enumerate(configs):
+        m_speed = torch.clamp(speeds * s_mult, min=0.0)
+        m_yaw = yaw_rates * 0.5 + yaw_offset
+        anchors[:, m] = constant_velocity_trajectory(m_speed, m_yaw, dt=dt, num_steps=num_steps)
+    return anchors
+
+
+
 def mean_trajectory_baseline(train_waypoints: torch.Tensor, num_samples: int) -> torch.Tensor:
     """
     Mean Trajectory (Dataset Centroid) baseline in trajectory space.

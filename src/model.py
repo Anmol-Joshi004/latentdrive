@@ -526,6 +526,7 @@ class TokenPredictor(nn.Module):
         dropout: float = 0.0,
         use_action_cond: bool = True,
         action_embed_dim: int = 2,
+        use_adaln: bool = True,
     ):
         super().__init__()
         self.in_dim = in_dim
@@ -534,6 +535,7 @@ class TokenPredictor(nn.Module):
         self.num_heads = num_heads
         self.num_tokens = grid_depth * grid_size * grid_size
         self.use_action_cond = use_action_cond
+        self.use_adaln = use_adaln
 
         self.in_proj = nn.Linear(in_dim, hidden_dim)
 
@@ -547,6 +549,14 @@ class TokenPredictor(nn.Module):
                 nn.Linear(hidden_dim // 2, hidden_dim),
             )
             self.action_pos_embed = nn.Parameter(torch.zeros(1, 1, hidden_dim))
+
+            if use_adaln:
+                self.adaln_mod = nn.ModuleList([
+                    nn.Linear(hidden_dim, 2 * hidden_dim) for _ in range(depth)
+                ])
+                for mod in self.adaln_mod:
+                    nn.init.zeros_(mod.weight)
+                    nn.init.zeros_(mod.bias)
 
         encoder_layer = nn.TransformerEncoderLayer(
             d_model=hidden_dim,
@@ -601,12 +611,21 @@ class TokenPredictor(nn.Module):
         if self.use_action_cond and actions is not None:
             if actions.dim() == 3:
                 actions = actions.mean(dim=1)
-            act_tok = self.action_encoder(actions).unsqueeze(1) + self.action_pos_embed  # [B, 1, hidden_dim]
-            h_cat = torch.cat([act_tok, h], dim=1)  # [B, 145, hidden_dim]
-            h_out = self.transformer(h_cat)
-            h_vis = h_out[:, 1:, :]
+            act_emb = self.action_encoder(actions)
+            act_tok = act_emb.unsqueeze(1) + self.action_pos_embed  # [B, 1, hidden_dim]
+            h = torch.cat([act_tok, h], dim=1)  # [B, 145, hidden_dim]
+
+            for l, layer in enumerate(self.transformer.layers):
+                if getattr(self, "use_adaln", False):
+                    gamma, beta = self.adaln_mod[l](act_emb).unsqueeze(1).chunk(2, dim=-1)
+                    h = h * (1.0 + gamma) + beta
+                h = layer(h)
+
+            h_vis = h[:, 1:, :]
         else:
-            h_vis = self.transformer(h)
+            for layer in self.transformer.layers:
+                h = layer(h)
+            h_vis = h
 
         h_vis = self.norm(h_vis)
         delta = self.out_proj(h_vis)
@@ -731,7 +750,7 @@ class MultimodalTrajectoryDecoder(nn.Module):
         num_modes: int = 6,
         num_heads: int = 8,
         mlp_hidden: int = 256,
-        use_residual: bool = False,
+        use_residual: bool = True,
     ):
         super().__init__()
         self.num_waypoints = num_waypoints
@@ -753,6 +772,12 @@ class MultimodalTrajectoryDecoder(nn.Module):
             nn.GELU(),
             nn.Linear(mlp_hidden, 2),
         )
+        # When using residual decoding, zero-initialize the final projection
+        # so output begins as exactly the Constant Velocity physical prior
+        if self.use_residual:
+            nn.init.zeros_(self.traj_mlp[-1].weight)
+            nn.init.zeros_(self.traj_mlp[-1].bias)
+
         self.mode_scorer = nn.Sequential(
             nn.Linear(in_dim * num_waypoints, mlp_hidden),
             nn.GELU(),
@@ -764,6 +789,8 @@ class MultimodalTrajectoryDecoder(nn.Module):
         tokens: torch.Tensor,
         return_all_modes: bool = False,
         cv_prior: torch.Tensor | None = None,
+        prev_trajectory: torch.Tensor | None = None,
+        momentum_weight: float = 0.5,
     ) -> tuple[torch.Tensor, torch.Tensor] | torch.Tensor:
         """
         Args:
@@ -771,6 +798,8 @@ class MultimodalTrajectoryDecoder(nn.Module):
             return_all_modes: if True, returns (all_trajs [B, K, 3, 2], mode_logits [B, K])
                               if False, returns best/most-likely trajectory [B, 3, 2]
             cv_prior: [B, 3, 2] optional Constant Velocity prior waypoints
+            prev_trajectory: [B, 3, 2] optional previous timestep trajectory for momentum smoothing
+            momentum_weight: penalty factor for sudden mode switching across frames
         """
         B = tokens.shape[0]
         queries = self.mode_query_embed.unsqueeze(0).expand(B, -1, -1, -1)  # [B, K, M, D]
@@ -789,6 +818,11 @@ class MultimodalTrajectoryDecoder(nn.Module):
         h_per_mode = h.view(B, self.num_modes, self.num_waypoints * self.in_dim)
         mode_logits = self.mode_scorer(h_per_mode).squeeze(-1)
 
+        # Drive-JEPA Momentum-Aware Temporal Smoothing
+        if prev_trajectory is not None:
+            mode_shift = torch.norm(wps - prev_trajectory.unsqueeze(1), dim=-1).mean(dim=-1)  # [B, K]
+            mode_logits = mode_logits - momentum_weight * mode_shift
+
         if return_all_modes:
             return wps, mode_logits
 
@@ -805,10 +839,13 @@ def winner_takes_all_traj_loss(
     pred_wps: torch.Tensor,
     pred_logits: torch.Tensor,
     gt_wps: torch.Tensor,
+    anchors: torch.Tensor | None = None,
+    lambda_anchor: float = 0.05,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
-    Drive-JEPA / Auto-JEPA Winner-Takes-All Trajectory Loss.
-    Backpropagates coordinate loss strictly through the closest candidate anchor.
+    Drive-JEPA / Auto-JEPA Winner-Takes-All Trajectory Loss with Kinematic Anchor Distillation.
+    Primary coordinate loss trains the closest candidate mode to match ground truth human trajectory,
+    while unselected modes are lightly regularized toward physical kinematic anchors to prevent mode collapse.
     """
     B, K, M, _ = pred_wps.shape
     gt_expanded = gt_wps.unsqueeze(1)  # [B, 1, M, 2]
@@ -819,6 +856,13 @@ def winner_takes_all_traj_loss(
     wta_loss = l1_dists[batch_idx, best_mode_idx].mean()
     cls_loss = F.cross_entropy(pred_logits, best_mode_idx)
     total_traj_loss = wta_loss + 0.5 * cls_loss
+
+    if anchors is not None:
+        anchor_dists = torch.norm(pred_wps - anchors, dim=-1).mean(dim=-1)  # [B, K]
+        mask_non_win = torch.ones((B, K), device=pred_wps.device, dtype=torch.bool)
+        mask_non_win[batch_idx, best_mode_idx] = False
+        anchor_loss = anchor_dists[mask_non_win].mean()
+        total_traj_loss = total_traj_loss + lambda_anchor * anchor_loss
 
     return total_traj_loss, wta_loss, cls_loss
 
@@ -876,6 +920,7 @@ class LatentWorldModelV2(nn.Module):
         action_embed_dim: int = 2,
         use_rope: bool = True,
         frame_causal: bool = True,
+        use_adaln: bool = True,
         use_residual_decoder: bool = False,
         asymmetric_stop_grad: bool = True,
         encoder_ckpt: str | None = None,
@@ -907,6 +952,7 @@ class LatentWorldModelV2(nn.Module):
                 num_heads=predictor_heads,
                 use_action_cond=use_action_cond,
                 action_embed_dim=action_embed_dim,
+                use_adaln=use_adaln,
             )
 
         self.trajectory_decoder = MultimodalTrajectoryDecoder(
@@ -925,6 +971,8 @@ class LatentWorldModelV2(nn.Module):
         actions: torch.Tensor | None = None,
         return_all_modes: bool = False,
         cv_prior: torch.Tensor | None = None,
+        prev_trajectory: torch.Tensor | None = None,
+        momentum_weight: float = 0.5,
     ):
         """
         Fast forward path directly operating on pre-extracted cached tokens.
@@ -933,6 +981,8 @@ class LatentWorldModelV2(nn.Module):
             actions: [B, 2] or None
             return_all_modes: if True, returns mode_logits as 4th element
             cv_prior: [B, 3, 2] optional Constant Velocity prior waypoints
+            prev_trajectory: [B, 3, 2] optional previous timestep trajectory
+            momentum_weight: penalty factor for sudden mode switching across frames
         Returns:
             tokens_pred:    [B, 144, 768]
             waypoints_pred: [B, 3, 2] (or [B, K, 3, 2] if return_all_modes)
@@ -943,12 +993,24 @@ class LatentWorldModelV2(nn.Module):
         dec_tokens = tokens_pred.detach() if self.asymmetric_stop_grad else tokens_pred
 
         if return_all_modes:
-            waypoints_pred, mode_logits = self.trajectory_decoder(dec_tokens, return_all_modes=True, cv_prior=cv_prior)
+            waypoints_pred, mode_logits = self.trajectory_decoder(
+                dec_tokens,
+                return_all_modes=True,
+                cv_prior=cv_prior,
+                prev_trajectory=prev_trajectory,
+                momentum_weight=momentum_weight,
+            )
             z_pred_pooled = dec_tokens.mean(dim=1)
             velocity_pred = self.velocity_probe(z_pred_pooled)
             return tokens_pred, waypoints_pred, velocity_pred, mode_logits
         else:
-            waypoints_pred = self.trajectory_decoder(dec_tokens, return_all_modes=False, cv_prior=cv_prior)
+            waypoints_pred = self.trajectory_decoder(
+                dec_tokens,
+                return_all_modes=False,
+                cv_prior=cv_prior,
+                prev_trajectory=prev_trajectory,
+                momentum_weight=momentum_weight,
+            )
             z_pred_pooled = dec_tokens.mean(dim=1)
             velocity_pred = self.velocity_probe(z_pred_pooled)
             return tokens_pred, waypoints_pred, velocity_pred
@@ -1053,6 +1115,7 @@ def load_token_world_model(
         action_embed_dim=getattr(pred_cfg, "action_embed_dim", 2),
         use_rope=getattr(pred_cfg, "use_rope", True),
         frame_causal=getattr(pred_cfg, "frame_causal", True),
+        use_adaln=getattr(pred_cfg, "use_adaln", True),
         use_residual_decoder=getattr(dec_cfg, "use_residual", False),
         load_encoder=load_encoder,
     )

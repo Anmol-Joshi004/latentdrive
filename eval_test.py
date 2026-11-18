@@ -175,6 +175,7 @@ def evaluate_test_set(
 
         tr_wps, te_wps = waypoints[train_mask], waypoints[test_mask]
         te_speeds, te_yaw_rates = ego_speed[test_mask], ego_yaw_rate[test_mask]
+        dt_test = float(cache["dt_past"][test_mask].mean()) if "dt_past" in cache else dt
 
         print(f"\n[Data Partitioning]")
         print(f"  Training Pairs   : {len(tr_past)} pairs across {len(train_scenes)} scenes")
@@ -198,13 +199,22 @@ def evaluate_test_set(
         test_actions = torch.stack([te_spd_in, te_yaw_in], dim=-1).to(device) if getattr(pred_cfg, "use_action_cond", True) else None
 
         # Batched inference helper to prevent memory spikes (Point 8 fix)
-        def run_batched_inference(model, past_t, acts, bsz=batch_size):
+        def run_batched_inference(model, past_t, acts, bsz=batch_size, prev_trajs=None):
             p_tok, p_wps_all, p_vel, m_log = [], [], [], []
             with torch.no_grad():
                 for i in range(0, len(past_t), bsz):
                     b_p = past_t[i:i+bsz].to(device)
                     b_a = acts[i:i+bsz].to(device) if acts is not None else None
-                    res = model.forward_from_tokens(b_p, actions=b_a, return_all_modes=True)
+                    b_cv = constant_velocity_trajectory(
+                        te_speeds[i:i+bsz].to(device),
+                        te_yaw_rates[i:i+bsz].to(device),
+                        dt=dt_test,
+                        num_steps=3,
+                    )
+                    b_prev = prev_trajs[i:i+bsz].to(device) if prev_trajs is not None else None
+                    res = model.forward_from_tokens(
+                        b_p, actions=b_a, return_all_modes=True, cv_prior=b_cv, prev_trajectory=b_prev
+                    )
                     p_tok.append(res[0].cpu())
                     p_wps_all.append(res[1].cpu())
                     p_vel.append(res[2].cpu())

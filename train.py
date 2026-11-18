@@ -85,6 +85,7 @@ from src.metrics import (
     compute_ade,
     compute_fde,
     constant_velocity_trajectory,
+    compute_kinematic_anchors,
     mean_trajectory_baseline,
 )
 from nuscenes.nuscenes import NuScenes
@@ -111,6 +112,7 @@ class Config:
     # Model & Architecture Strategy
     model_type    = "token_v2"  # "token_v2" (Roadmap Steps 1 & 2) or "single_vector"
     token_cache_path = os.path.join(_PROJECT_ROOT, "data", "tokens_144_cache_mini.pt")
+    dt            = 0.5         # Sampling interval (seconds)
 
     embed_dim     = 768
     hidden_dim    = 512
@@ -133,7 +135,9 @@ class Config:
     action_mode          = "causal_past"# "causal_past", "oracle_future", "none"
     standardize_actions  = True         # Standardize actions to mean=0, std=1 using train set
     mask_same_scene_nce  = True         # Exclude same-scene pairs from InfoNCE negatives
-    use_residual_decoder = False        # Residual decoding from Causal CV path
+    use_residual_decoder = True         # Residual decoding from Causal CV path
+    use_kinematic_anchors = True        # Kinematic Anchor Distillation (Point 5)
+    lambda_anchor        = 0.05        # Weight for non-winning anchor regularization
     select_metric        = "val_ade"    # "val_ade", "val_token_r2", "val_loss"
     run_tag              = ""           # Optional run tag suffix for files
 
@@ -443,8 +447,22 @@ def compute_v2_losses(
     B = b_past.shape[0]
     actions = torch.stack([b_spd, b_yaw], dim=-1) if (cfg.use_action_cond and cfg.action_mode != "none") else None
 
+    # De-standardize speed and yaw rate for physical kinematics (CV prior & kinematic anchors)
+    stats = getattr(cfg, "action_stats", None)
+    if cfg.standardize_actions and stats is not None:
+        b_spd_phys = b_spd * stats["spd_std"] + stats["spd_mean"]
+        b_yaw_phys = b_yaw * stats["yaw_std"] + stats["yaw_mean"]
+    else:
+        b_spd_phys = b_spd
+        b_yaw_phys = b_yaw
+
+    if getattr(cfg, "use_residual_decoder", True) or getattr(model, "use_residual_decoder", False):
+        cv_prior = constant_velocity_trajectory(b_spd_phys, b_yaw_phys, dt=cfg.dt, num_steps=cfg.num_waypoints)
+    else:
+        cv_prior = None
+
     pred_tokens, pred_wps, pred_vel, mode_logits = model.forward_from_tokens(
-        b_past, actions=actions, return_all_modes=True
+        b_past, actions=actions, return_all_modes=True, cv_prior=cv_prior
     )
 
     # 1. Feature alignment loss (Auto-JEPA Eq 8)
@@ -479,8 +497,15 @@ def compute_v2_losses(
     else:
         loss_change_mag = torch.tensor(0.0, device=device)
 
-    # 5. Multimodal Winner-Takes-All Trajectory Loss (Drive-JEPA)
-    loss_traj, wta_loss, cls_loss = winner_takes_all_traj_loss(pred_wps, mode_logits, b_wps)
+    # 5. Multimodal Winner-Takes-All Trajectory Loss with Kinematic Anchor Distillation (Drive-JEPA / Point 5)
+    if getattr(cfg, "use_kinematic_anchors", True):
+        anchors = compute_kinematic_anchors(b_spd_phys, b_yaw_phys, dt=cfg.dt, num_steps=cfg.num_waypoints)
+    else:
+        anchors = None
+
+    loss_traj, wta_loss, cls_loss = winner_takes_all_traj_loss(
+        pred_wps, mode_logits, b_wps, anchors=anchors, lambda_anchor=getattr(cfg, "lambda_anchor", 0.05)
+    )
 
     # 6. Velocity Probe Loss
     gt_vel = torch.stack([b_spd, b_yaw], dim=-1)
@@ -550,8 +575,9 @@ def train_token_world_model_v2(cfg: Config, resume_from: str | None = None):
     tokens_future = cache["tokens_future"]
     waypoints     = cache["waypoints"]
     scene_names   = cache["scene_names"]
-    dt            = cache.get("dt", 0.5)
-    horizon_s     = cache.get("horizon_s", 1.5)
+    dt            = float(cache.get("dt", 0.5))
+    horizon_s     = float(cache.get("horizon_s", 1.5))
+    cfg.dt        = dt
 
     # Action conditioning selection (Causal vs Oracle vs None)
     if cfg.action_mode == "causal_past":
@@ -583,8 +609,15 @@ def train_token_world_model_v2(cfg: Config, resume_from: str | None = None):
     print(f"  Horizon Length : {horizon_s}s (dt = {dt}s, K=3 waypoints)")
 
     # 2. Strict Log-Disjoint Partitioning
-    splits_cached = os.path.join(os.path.dirname(cfg.token_cache_path), "splits_trainval_255.json")
-    if "255" in os.path.basename(cfg.token_cache_path) and os.path.exists(splits_cached):
+    n_unique_scenes = len(set(scene_names))
+    splits_cached = os.path.join(os.path.dirname(cfg.token_cache_path), f"splits_trainval_{n_unique_scenes}.json")
+    if not os.path.exists(splits_cached):
+        # Fallback check for 255
+        splits_255 = os.path.join(os.path.dirname(cfg.token_cache_path), "splits_trainval_255.json")
+        if n_unique_scenes == 255 and os.path.exists(splits_255):
+            splits_cached = splits_255
+
+    if os.path.exists(splits_cached):
         import json
         with open(splits_cached) as f:
             split_info = json.load(f)
@@ -592,6 +625,13 @@ def train_token_world_model_v2(cfg: Config, resume_from: str | None = None):
     else:
         nusc = NuScenes(version=cfg.version, dataroot=cfg.data_root, verbose=False)
         split_info = get_mini_splits(nusc) if "mini" in cfg.version else get_trainval_splits(nusc, dataroot=cfg.data_root)
+        try:
+            import json
+            with open(splits_cached, "w") as f:
+                json.dump(split_info, f, indent=2)
+            print(f"  [Splits Resolver] Cached log-disjoint splits to: {splits_cached}")
+        except Exception as e:
+            print(f"  [Splits Resolver] Note: could not write splits cache ({e})")
 
     train_scenes     = set(split_info["train"])
     inner_val_scenes = set(split_info["inner_val"])
@@ -628,6 +668,7 @@ def train_token_world_model_v2(cfg: Config, resume_from: str | None = None):
             "yaw_mean": yaw_m,
             "yaw_std":  yaw_s,
         }
+        cfg.action_stats = action_stats
         print(f"\n[Action Normalization]")
         print(f"  Train Speed Mean/Std : {spd_m:.2f} m/s / {spd_s:.2f} m/s")
         print(f"  Train Yaw Mean/Std   : {yaw_m:.4f} rad/s / {yaw_s:.4f} rad/s")
@@ -687,6 +728,7 @@ def train_token_world_model_v2(cfg: Config, resume_from: str | None = None):
         action_embed_dim=cfg.action_embed_dim,
         use_rope=cfg.use_rope,
         frame_causal=cfg.frame_causal,
+        use_adaln=getattr(cfg, "use_adaln", True),
         use_residual_decoder=cfg.use_residual_decoder,
         asymmetric_stop_grad=cfg.asymmetric_stop_grad,
         load_encoder=False,
@@ -742,11 +784,17 @@ def train_token_world_model_v2(cfg: Config, resume_from: str | None = None):
     val_wps      = waypoints[val_mask]
     val_speeds   = ego_speed[val_mask]
     val_yaw_rates = ego_yaw_rate[val_mask]
+    if cfg.standardize_actions and action_stats is not None:
+        val_speeds_phys = val_speeds * action_stats["spd_std"] + action_stats["spd_mean"]
+        val_yaw_phys = val_yaw_rates * action_stats["yaw_std"] + action_stats["yaw_mean"]
+    else:
+        val_speeds_phys = val_speeds
+        val_yaw_phys = val_yaw_rates
 
     b_copy_r2  = token_r2_score(val_past_f, val_fut_f, mu=mu_tokens_train.cpu())
     b_copy_mse = token_mse_error(val_past_f, val_fut_f)
 
-    cv_wps = constant_velocity_trajectory(val_speeds, val_yaw_rates, dt=dt, num_steps=3)
+    cv_wps = constant_velocity_trajectory(val_speeds_phys, val_yaw_phys, dt=dt, num_steps=3)
     b_cv_ade = compute_ade(cv_wps, val_wps)
     b_cv_fde = compute_fde(cv_wps, val_wps)
 
@@ -981,6 +1029,7 @@ def train_token_world_model_v2(cfg: Config, resume_from: str | None = None):
             action_mode=cfg.action_mode,
             standardize_actions=cfg.standardize_actions,
             action_stats=action_stats,
+            use_adaln=getattr(cfg, "use_adaln", True),
         )
         dec_cfg = TrajectoryDecoderConfig(
             in_dim=cfg.embed_dim,
@@ -1266,6 +1315,8 @@ if __name__ == "__main__":
     parser.add_argument("--mask_same_scene_nce", action=argparse.BooleanOptionalAction, default=None, help="Mask out same-scene pairs in InfoNCE")
     parser.add_argument("--lambda_change_mag", type=float, default=None, help="Weight for change magnitude loss (0.0 to disable)")
     parser.add_argument("--use_residual_decoder", action=argparse.BooleanOptionalAction, default=None, help="Residual waypoint decoding from CV path")
+    parser.add_argument("--use_kinematic_anchors", action=argparse.BooleanOptionalAction, default=None, help="Kinematic Anchor Distillation")
+    parser.add_argument("--lambda_anchor", type=float, default=None, help="Weight for kinematic anchor regularization")
     parser.add_argument("--run_tag", type=str, default=None, help="Tag suffix for output filenames")
     args = parser.parse_args()
 
@@ -1290,6 +1341,8 @@ if __name__ == "__main__":
     if args.mask_same_scene_nce is not None: cfg.mask_same_scene_nce = args.mask_same_scene_nce
     if args.lambda_change_mag is not None: cfg.lambda_change_mag = args.lambda_change_mag
     if args.use_residual_decoder is not None: cfg.use_residual_decoder = args.use_residual_decoder
+    if args.use_kinematic_anchors is not None: cfg.use_kinematic_anchors = args.use_kinematic_anchors
+    if args.lambda_anchor is not None: cfg.lambda_anchor = args.lambda_anchor
     if args.run_tag is not None: cfg.run_tag = args.run_tag
 
     train(cfg, resume_from=args.resume)

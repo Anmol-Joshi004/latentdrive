@@ -62,6 +62,7 @@ class TokenPredictorConfig:
     action_embed_dim: int = 2          # [v_x (speed), omega_z (yaw rate)]
     use_rope: bool = True              # 3D Rotary Position Embeddings for MetaPredictorAC
     frame_causal: bool = True          # Block-causal attention across temporal tubelets
+    use_adaln: bool = True             # Adaptive Layer Normalization for TokenPredictor
     action_mode: str = "causal_past"   # "causal_past", "oracle_future", "none"
     standardize_actions: bool = True   # Standardize actions to mean=0, std=1
     action_stats: dict | None = None   # Training set action standardization stats
