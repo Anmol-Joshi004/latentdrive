@@ -176,20 +176,39 @@ def extract_scene_clips_and_trajectories(
                 ego_diff = q_anchor_inv.rotate(glob_diff)
                 waypoints.append([ego_diff[0], ego_diff[1]])  # [x_long, y_lat]
 
-            # Ego speed and yaw rate over first 0.5s step
-            v_x = waypoints[0][0] / 0.5  # forward velocity (m/s)
-            q_rel = q_anchor_inv * kfs[anchor_idx + 1]["rotation"]
-            yaw_rel = q_rel.yaw_pitch_roll[0]
-            yaw_rate = yaw_rel / 0.5  # yaw rate (rad/s)
+            # Causal past motion: transition from anchor_idx - 1 to anchor_idx
+            prev_kf = kfs[anchor_idx - 1]
+            dt_past = max((anchor_kf["timestamp"] - prev_kf["timestamp"]) / 1e6, 1e-3)
+            past_glob_diff = anchor_kf["translation"] - prev_kf["translation"]
+            past_ego_diff = q_anchor_inv.rotate(past_glob_diff)
+            past_v_x = past_ego_diff[0] / dt_past  # forward velocity (m/s)
+
+            q_past_rel = prev_kf["rotation"].inverse * anchor_kf["rotation"]
+            past_yaw_rel = q_past_rel.yaw_pitch_roll[0]
+            past_yaw_rate = past_yaw_rel / dt_past  # yaw rate (rad/s)
+
+            # Future motion: transition from anchor_idx to anchor_idx + 1 (for Oracle CV benchmark)
+            fut_kf_1 = kfs[anchor_idx + 1]
+            dt_fut = max((fut_kf_1["timestamp"] - anchor_kf["timestamp"]) / 1e6, 1e-3)
+            fut_v_x = waypoints[0][0] / dt_fut
+            q_fut_rel = q_anchor_inv * fut_kf_1["rotation"]
+            fut_yaw_rel = q_fut_rel.yaw_pitch_roll[0]
+            fut_yaw_rate = fut_yaw_rel / dt_fut
 
             pair_definitions.append({
                 "scene_name": sname,
                 "clip_idx_past": clip_map[(sname, s_past)],
                 "clip_idx_future": clip_map[(sname, s_future)],
                 "waypoints": waypoints,
-                "ego_speed": v_x,
-                "ego_yaw_rate": yaw_rate,
+                "past_speed": past_v_x,
+                "past_yaw_rate": past_yaw_rate,
+                "fut_speed": fut_v_x,
+                "fut_yaw_rate": fut_yaw_rate,
+                "ego_speed": past_v_x,        # Causal default for backward compatibility
+                "ego_yaw_rate": past_yaw_rate, # Causal default for backward compatibility
                 "timestamp": t_anchor,
+                "dt_past": dt_past,
+                "dt_fut": dt_fut,
             })
 
     print(f"[Scanner] Constructed {len(pair_definitions)} horizon-1.5s pairs (k=3 steps).")
@@ -286,8 +305,12 @@ def run_extraction(
     z_past = torch.zeros((num_pairs, 768), dtype=torch.float16)
     z_future = torch.zeros((num_pairs, 768), dtype=torch.float16)
     waypoints = torch.zeros((num_pairs, 3, 2), dtype=torch.float32)
-    ego_speed = torch.zeros((num_pairs,), dtype=torch.float32)
-    ego_yaw_rate = torch.zeros((num_pairs,), dtype=torch.float32)
+    past_speed = torch.zeros((num_pairs,), dtype=torch.float32)
+    past_yaw_rate = torch.zeros((num_pairs,), dtype=torch.float32)
+    fut_speed = torch.zeros((num_pairs,), dtype=torch.float32)
+    fut_yaw_rate = torch.zeros((num_pairs,), dtype=torch.float32)
+    dt_past = torch.zeros((num_pairs,), dtype=torch.float32)
+    dt_fut = torch.zeros((num_pairs,), dtype=torch.float32)
     scene_names = []
     timestamps = []
 
@@ -299,8 +322,12 @@ def run_extraction(
         z_past[idx] = all_z_pooled[c_past]
         z_future[idx] = all_z_pooled[c_fut]
         waypoints[idx] = torch.tensor(p["waypoints"], dtype=torch.float32)
-        ego_speed[idx] = float(p["ego_speed"])
-        ego_yaw_rate[idx] = float(p["ego_yaw_rate"])
+        past_speed[idx] = float(p["past_speed"])
+        past_yaw_rate[idx] = float(p["past_yaw_rate"])
+        fut_speed[idx] = float(p["fut_speed"])
+        fut_yaw_rate[idx] = float(p["fut_yaw_rate"])
+        dt_past[idx] = float(p["dt_past"])
+        dt_fut[idx] = float(p["dt_fut"])
         scene_names.append(p["scene_name"])
         timestamps.append(p["timestamp"])
 
@@ -312,12 +339,18 @@ def run_extraction(
         "z_past":        z_past,
         "z_future":      z_future,
         "waypoints":     waypoints,
-        "ego_speed":     ego_speed,
-        "ego_yaw_rate":  ego_yaw_rate,
+        "past_speed":    past_speed,
+        "past_yaw_rate": past_yaw_rate,
+        "fut_speed":     fut_speed,
+        "fut_yaw_rate":  fut_yaw_rate,
+        "ego_speed":     past_speed,          # Causal default for backward compatibility
+        "ego_yaw_rate":  past_yaw_rate,       # Causal default for backward compatibility
+        "dt_past":       dt_past,
+        "dt_fut":        dt_fut,
         "scene_names":   scene_names,
         "timestamps":    timestamps,
         "horizon_s":     1.5,
-        "dt":            0.5,
+        "dt":            float(dt_past.mean()),
         "clip_len":      CLIP_LEN,
         "grid_tokens":   144,
         "grid_shape":    (4, 6, 6),
@@ -328,6 +361,12 @@ def run_extraction(
         "n_scenes":      len(unique_scenes),
         "n_pairs":       num_pairs,
         "created_at":    time.strftime("%Y-%m-%d %H:%M:%S"),
+        "stats": {
+            "past_speed_mean": float(past_speed.mean()),
+            "past_speed_std":  float(past_speed.std().clamp(min=1e-3)),
+            "past_yaw_mean":   float(past_yaw_rate.mean()),
+            "past_yaw_std":    float(past_yaw_rate.std().clamp(min=1e-4)),
+        },
     }
 
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
@@ -341,8 +380,8 @@ def run_extraction(
     print(f"       Tokens Past   : {tokens_past.shape} (fp16)")
     print(f"       Tokens Future : {tokens_future.shape} (fp16)")
     print(f"       Waypoints     : {waypoints.shape} (float32, 1.5s horizon)")
-    print(f"       Ego Speed     : {ego_speed.shape} (mean={ego_speed.mean():.2f} m/s)")
-    print(f"       Ego Yaw Rate  : {ego_yaw_rate.shape} (mean={ego_yaw_rate.mean():.4f} rad/s)")
+    print(f"       Causal Speed  : {past_speed.shape} (mean={past_speed.mean():.2f} m/s, std={past_speed.std():.2f})")
+    print(f"       Causal Yaw    : {past_yaw_rate.shape} (mean={past_yaw_rate.mean():.4f} rad/s, std={past_yaw_rate.std():.4f})")
     print(f"{'='*78}\n")
 
 

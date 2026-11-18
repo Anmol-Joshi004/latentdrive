@@ -561,8 +561,25 @@ class TokenPredictor(nn.Module):
         self.norm = nn.LayerNorm(hidden_dim, eps=1e-6)
         self.out_proj = nn.Linear(hidden_dim, in_dim)
 
-        # Meta V-JEPA 2 depth-dependent residual block rescaling: 1 / sqrt(2 * layer_id)
+        # PyTorch nn.TransformerEncoder deep-copies encoder_layer, causing all layers
+        # to share identical initial weights. Re-initialize each layer independently:
         for layer_id, layer in enumerate(self.transformer.layers):
+            if hasattr(layer.self_attn, "in_proj_weight") and layer.self_attn.in_proj_weight is not None:
+                nn.init.trunc_normal_(layer.self_attn.in_proj_weight, std=0.02)
+            if hasattr(layer.self_attn, "out_proj") and layer.self_attn.out_proj.weight is not None:
+                nn.init.trunc_normal_(layer.self_attn.out_proj.weight, std=0.02)
+            nn.init.trunc_normal_(layer.linear1.weight, std=0.02)
+            nn.init.trunc_normal_(layer.linear2.weight, std=0.02)
+            if layer.linear1.bias is not None:
+                nn.init.zeros_(layer.linear1.bias)
+            if layer.linear2.bias is not None:
+                nn.init.zeros_(layer.linear2.bias)
+            if hasattr(layer.self_attn, "in_proj_bias") and layer.self_attn.in_proj_bias is not None:
+                nn.init.zeros_(layer.self_attn.in_proj_bias)
+            if hasattr(layer.self_attn, "out_proj") and layer.self_attn.out_proj.bias is not None:
+                nn.init.zeros_(layer.self_attn.out_proj.bias)
+
+            # Meta V-JEPA 2 depth-dependent residual block rescaling: 1 / sqrt(2 * layer_id)
             scale = 1.0 / math.sqrt(2.0 * (layer_id + 1))
             layer.self_attn.out_proj.weight.data.mul_(scale)
             layer.linear2.weight.data.mul_(scale)
@@ -619,6 +636,8 @@ class MetaPredictorAC(nn.Module):
         grid_depth: int = 4,
         action_embed_dim: int = 2,
         use_residual: bool = True,
+        use_rope: bool = True,
+        frame_causal: bool = True,
     ):
         super().__init__()
         self.in_dim = in_dim
@@ -626,6 +645,8 @@ class MetaPredictorAC(nn.Module):
         self.grid_depth = grid_depth
         self.grid_size = grid_size
         self.use_residual = use_residual
+        self.use_rope = use_rope
+        self.frame_causal = frame_causal
 
         # Ensure vjepa2_official is accessible on sys.path
         import sys
@@ -645,8 +666,14 @@ class MetaPredictorAC(nn.Module):
             depth=depth,
             num_heads=num_heads,
             action_embed_dim=action_embed_dim,
-            use_rope=False,
+            use_rope=use_rope,
+            is_frame_causal=frame_causal,
         )
+
+        # Zero-initialize predictor projection so Candidate B starts as an identity / copy-the-past baseline
+        nn.init.zeros_(self.predictor.predictor_proj.weight)
+        if self.predictor.predictor_proj.bias is not None:
+            nn.init.zeros_(self.predictor.predictor_proj.bias)
 
     def forward(
         self,
@@ -704,11 +731,13 @@ class MultimodalTrajectoryDecoder(nn.Module):
         num_modes: int = 6,
         num_heads: int = 8,
         mlp_hidden: int = 256,
+        use_residual: bool = False,
     ):
         super().__init__()
         self.num_waypoints = num_waypoints
         self.num_modes = num_modes
         self.in_dim = in_dim
+        self.use_residual = use_residual
 
         self.mode_query_embed = nn.Parameter(
             torch.randn(num_modes, num_waypoints, in_dim) * 0.02
@@ -734,12 +763,14 @@ class MultimodalTrajectoryDecoder(nn.Module):
         self,
         tokens: torch.Tensor,
         return_all_modes: bool = False,
+        cv_prior: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor] | torch.Tensor:
         """
         Args:
             tokens: [B, 144, in_dim]
             return_all_modes: if True, returns (all_trajs [B, K, 3, 2], mode_logits [B, K])
                               if False, returns best/most-likely trajectory [B, 3, 2]
+            cv_prior: [B, 3, 2] optional Constant Velocity prior waypoints
         """
         B = tokens.shape[0]
         queries = self.mode_query_embed.unsqueeze(0).expand(B, -1, -1, -1)  # [B, K, M, D]
@@ -752,6 +783,9 @@ class MultimodalTrajectoryDecoder(nn.Module):
         h = self.norm(queries_flat + attn_out)
 
         wps = self.traj_mlp(h).view(B, self.num_modes, self.num_waypoints, 2)
+        if self.use_residual and cv_prior is not None:
+            wps = cv_prior.unsqueeze(1) + wps
+
         h_per_mode = h.view(B, self.num_modes, self.num_waypoints * self.in_dim)
         mode_logits = self.mode_scorer(h_per_mode).squeeze(-1)
 
@@ -840,6 +874,9 @@ class LatentWorldModelV2(nn.Module):
         predictor_type: str = "custom_ac",
         use_action_cond: bool = True,
         action_embed_dim: int = 2,
+        use_rope: bool = True,
+        frame_causal: bool = True,
+        use_residual_decoder: bool = False,
         asymmetric_stop_grad: bool = True,
         encoder_ckpt: str | None = None,
         load_encoder: bool = True,
@@ -848,6 +885,7 @@ class LatentWorldModelV2(nn.Module):
         self.predictor_type = predictor_type
         self.use_action_cond = use_action_cond
         self.asymmetric_stop_grad = asymmetric_stop_grad
+        self.use_residual_decoder = use_residual_decoder
 
         self.encoder = VJEPAEncoder(ckpt_path=encoder_ckpt) if load_encoder else None
 
@@ -858,6 +896,8 @@ class LatentWorldModelV2(nn.Module):
                 depth=predictor_depth,
                 num_heads=predictor_heads,
                 action_embed_dim=action_embed_dim,
+                use_rope=use_rope,
+                frame_causal=frame_causal,
             )
         else:
             self.predictor = TokenPredictor(
@@ -873,6 +913,7 @@ class LatentWorldModelV2(nn.Module):
             in_dim=embed_dim,
             num_waypoints=num_waypoints,
             num_modes=num_modes,
+            use_residual=use_residual_decoder,
         )
         self.velocity_probe = VelocityProbe(
             in_dim=embed_dim,
@@ -883,6 +924,7 @@ class LatentWorldModelV2(nn.Module):
         tokens_past: torch.Tensor,
         actions: torch.Tensor | None = None,
         return_all_modes: bool = False,
+        cv_prior: torch.Tensor | None = None,
     ):
         """
         Fast forward path directly operating on pre-extracted cached tokens.
@@ -890,6 +932,7 @@ class LatentWorldModelV2(nn.Module):
             tokens_past: [B, 144, 768]
             actions: [B, 2] or None
             return_all_modes: if True, returns mode_logits as 4th element
+            cv_prior: [B, 3, 2] optional Constant Velocity prior waypoints
         Returns:
             tokens_pred:    [B, 144, 768]
             waypoints_pred: [B, 3, 2] (or [B, K, 3, 2] if return_all_modes)
@@ -900,12 +943,12 @@ class LatentWorldModelV2(nn.Module):
         dec_tokens = tokens_pred.detach() if self.asymmetric_stop_grad else tokens_pred
 
         if return_all_modes:
-            waypoints_pred, mode_logits = self.trajectory_decoder(dec_tokens, return_all_modes=True)
+            waypoints_pred, mode_logits = self.trajectory_decoder(dec_tokens, return_all_modes=True, cv_prior=cv_prior)
             z_pred_pooled = dec_tokens.mean(dim=1)
             velocity_pred = self.velocity_probe(z_pred_pooled)
             return tokens_pred, waypoints_pred, velocity_pred, mode_logits
         else:
-            waypoints_pred = self.trajectory_decoder(dec_tokens, return_all_modes=False)
+            waypoints_pred = self.trajectory_decoder(dec_tokens, return_all_modes=False, cv_prior=cv_prior)
             z_pred_pooled = dec_tokens.mean(dim=1)
             velocity_pred = self.velocity_probe(z_pred_pooled)
             return tokens_pred, waypoints_pred, velocity_pred
@@ -951,6 +994,9 @@ def token_model_checkpoint_payload(
     epoch: int,
     metrics: dict,
     run_info: dict | None = None,
+    optimizer_state: dict | None = None,
+    scheduler_state: dict | None = None,
+    action_stats: dict | None = None,
 ) -> dict:
     """Weights plus everything needed to rebuild the exact model later."""
     payload = {
@@ -962,6 +1008,12 @@ def token_model_checkpoint_payload(
         "trajectory_decoder_config": decoder_cfg.to_dict(),
         "metrics": metrics,
     }
+    if optimizer_state is not None:
+        payload["optimizer_state"] = optimizer_state
+    if scheduler_state is not None:
+        payload["scheduler_state"] = scheduler_state
+    if action_stats is not None:
+        payload["action_stats"] = action_stats
     if run_info:
         payload.update(run_info)
     return payload
@@ -999,6 +1051,9 @@ def load_token_world_model(
         predictor_type=getattr(pred_cfg, "predictor_type", "custom_ac"),
         use_action_cond=getattr(pred_cfg, "use_action_cond", True),
         action_embed_dim=getattr(pred_cfg, "action_embed_dim", 2),
+        use_rope=getattr(pred_cfg, "use_rope", True),
+        frame_causal=getattr(pred_cfg, "frame_causal", True),
+        use_residual_decoder=getattr(dec_cfg, "use_residual", False),
         load_encoder=load_encoder,
     )
     if "predictor" in ckpt:

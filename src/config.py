@@ -60,6 +60,11 @@ class TokenPredictorConfig:
     predictor_type: str = "custom_ac"  # "custom_ac" (ours) or "meta_ac" (official V-JEPA 2-AC)
     use_action_cond: bool = True
     action_embed_dim: int = 2          # [v_x (speed), omega_z (yaw rate)]
+    use_rope: bool = True              # 3D Rotary Position Embeddings for MetaPredictorAC
+    frame_causal: bool = True          # Block-causal attention across temporal tubelets
+    action_mode: str = "causal_past"   # "causal_past", "oracle_future", "none"
+    standardize_actions: bool = True   # Standardize actions to mean=0, std=1
+    action_stats: dict | None = None   # Training set action standardization stats
 
     @property
     def num_tokens(self) -> int:
@@ -82,6 +87,7 @@ class TrajectoryDecoderConfig:
     # Multimodal proposals (Drive-JEPA / Auto-JEPA standard)
     num_modes: int = 6
     use_multimodal: bool = True
+    use_residual: bool = False         # Residual decoding from Causal CV baseline
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -109,6 +115,9 @@ class TrainingLossConfig:
     lambda_traj: float = 1.0
     lambda_vel: float = 0.5
     normalize_reps: bool = True
+    # Audit hardening
+    select_metric: str = "val_ade"     # "val_ade", "val_token_r2", "val_loss"
+    mask_same_scene_nce: bool = True   # Exclude same-scene pairs from InfoNCE negatives
 
     def to_dict(self) -> dict:
         return asdict(self)

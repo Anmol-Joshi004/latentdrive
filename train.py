@@ -121,6 +121,14 @@ class Config:
     num_waypoints        = 3
     num_modes            = 6            # Multimodal trajectory modes (Drive-JEPA / Auto-JEPA)
     asymmetric_stop_grad = True         # WA-JEPA gradient isolation
+    use_rope             = True         # 3D Rotary Position Embeddings for MetaPredictorAC
+    frame_causal         = True         # Block-causal attention across temporal tubelets
+    action_mode          = "causal_past"# "causal_past", "oracle_future", "none"
+    standardize_actions  = True         # Standardize actions to mean=0, std=1 using train set
+    mask_same_scene_nce  = True         # Exclude same-scene pairs from InfoNCE negatives
+    use_residual_decoder = False        # Residual decoding from Causal CV path
+    select_metric        = "val_ade"    # "val_ade", "val_token_r2", "val_loss"
+    run_tag              = ""           # Optional run tag suffix for files
 
     # Training & Hyperparameters (Auto-JEPA / WA-JEPA / V-JEPA 2-AC synthesis)
     epochs        = 30
@@ -410,6 +418,93 @@ def evaluate_validation(
 
 
 # ---------------------------------------------------------------------------
+# Unified Loss Calculation for V2 (Auto-JEPA + WA-JEPA + Drive-JEPA)
+# ---------------------------------------------------------------------------
+
+def compute_v2_losses(
+    model: LatentWorldModelV2,
+    b_past: torch.Tensor,
+    b_fut: torch.Tensor,
+    b_wps: torch.Tensor,
+    b_spd: torch.Tensor,
+    b_yaw: torch.Tensor,
+    b_scene_ids: torch.Tensor | None,
+    cfg: Config,
+    device: torch.device,
+) -> dict:
+    """Unified forward and loss evaluation ensuring identical losses across train and val."""
+    B = b_past.shape[0]
+    actions = torch.stack([b_spd, b_yaw], dim=-1) if (cfg.use_action_cond and cfg.action_mode != "none") else None
+
+    pred_tokens, pred_wps, pred_vel, mode_logits = model.forward_from_tokens(
+        b_past, actions=actions, return_all_modes=True
+    )
+
+    # 1. Feature alignment loss (Auto-JEPA Eq 8)
+    norm_pred = F.layer_norm(pred_tokens, (pred_tokens.size(-1),))
+    norm_target = F.layer_norm(b_fut, (b_fut.size(-1),))
+    loss_feat = F.smooth_l1_loss(norm_pred, norm_target, beta=1.0)
+
+    # 2. Token-wise cosine alignment loss (Auto-JEPA Eq 9)
+    cos_sim = F.cosine_similarity(pred_tokens, b_fut, dim=-1)
+    loss_cos = (1.0 - cos_sim).mean()
+
+    # 3. Scene-Masked Batch-level InfoNCE contrastive loss
+    q_vec = F.normalize(pred_tokens.flatten(1), p=2, dim=-1)
+    k_vec = F.normalize(b_fut.flatten(1), p=2, dim=-1)
+    nce_logits = torch.matmul(q_vec, k_vec.T) / cfg.nce_temp
+
+    if cfg.mask_same_scene_nce and b_scene_ids is not None:
+        same_scene = (b_scene_ids.unsqueeze(1) == b_scene_ids.unsqueeze(0))
+        eye = torch.eye(B, dtype=torch.bool, device=device)
+        false_negatives = same_scene & ~eye
+        nce_logits = nce_logits.masked_fill(false_negatives, -1e9)
+
+    labels = torch.arange(B, device=device)
+    loss_nce = F.cross_entropy(nce_logits, labels)
+
+    # 4. Change-Magnitude Ratio Regularizer (WA-JEPA Eq 25)
+    delta_pred = torch.norm(pred_tokens - b_past, dim=-1).mean()
+    delta_true = torch.norm(b_fut - b_past, dim=-1).mean()
+    r_delta = delta_pred / (delta_true + 1e-6)
+    if cfg.lambda_change_mag > 0:
+        loss_change_mag = torch.abs(r_delta - 1.0)
+    else:
+        loss_change_mag = torch.tensor(0.0, device=device)
+
+    # 5. Multimodal Winner-Takes-All Trajectory Loss (Drive-JEPA)
+    loss_traj, wta_loss, cls_loss = winner_takes_all_traj_loss(pred_wps, mode_logits, b_wps)
+
+    # 6. Velocity Probe Loss
+    gt_vel = torch.stack([b_spd, b_yaw], dim=-1)
+    loss_vel = F.mse_loss(pred_vel, gt_vel)
+
+    loss_total = (
+        cfg.lambda_feat * loss_feat +
+        cfg.lambda_cos  * loss_cos +
+        cfg.lambda_nce  * loss_nce +
+        (cfg.lambda_change_mag * loss_change_mag if cfg.lambda_change_mag > 0 else 0.0) +
+        cfg.lambda_traj * loss_traj +
+        cfg.lambda_vel  * loss_vel
+    )
+
+    return {
+        "loss_total": loss_total,
+        "loss_feat": loss_feat.item(),
+        "loss_cos": loss_cos.item(),
+        "loss_nce": loss_nce.item(),
+        "loss_change_mag": loss_change_mag.item() if isinstance(loss_change_mag, torch.Tensor) else loss_change_mag,
+        "loss_traj": loss_traj.item(),
+        "loss_vel": loss_vel.item(),
+        "r_delta": r_delta.item(),
+        "pred_tokens": pred_tokens,
+        "pred_wps": pred_wps,
+        "mode_logits": mode_logits,
+        "pred_vel": pred_vel,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Training Routine for LatentDrive V2 (Roadmap Steps 1 & 2)
 # ---------------------------------------------------------------------------
 
@@ -425,9 +520,10 @@ def train_token_world_model_v2(cfg: Config, resume_from: str | None = None):
     print(f"  Epochs           : {cfg.epochs}")
     print(f"  Batch size       : {cfg.batch_size}")
     print(f"  Learning Rate    : {cfg.lr}")
-    print(f"  Predictor Arch   : ViT (6 layers, d_model=384, heads=12, 144 tokens, 3D sincos PE)")
-    print(f"  Trajectory Dec   : Cross-Attn Query Decoder (K=3 waypoints at 0.5s, 1.0s, 1.5s)")
-    print(f"  Velocity Probe   : MLP (speed v_x + steering yaw rate omega_z)")
+    print(f"  Predictor Arch   : {cfg.predictor_type.upper()} (6 layers, d_model={cfg.predictor_hidden_dim}, heads={cfg.predictor_heads})")
+    print(f"  Action Mode      : {cfg.action_mode.upper()} (Standardize: {cfg.standardize_actions})")
+    print(f"  Trajectory Dec   : Multimodal (K={cfg.num_modes} modes, Residual: {cfg.use_residual_decoder})")
+    print(f"  Selection Metric : {cfg.select_metric}")
     print(f"  Compound Loss    : {cfg.lambda_feat}*Feat + {cfg.lambda_cos}*Cos + {cfg.lambda_nce}*InfoNCE + {cfg.lambda_change_mag}*ChangeMag + {cfg.lambda_traj}*WTA_Traj + {cfg.lambda_vel}*MSE(vel)")
 
     # 1. Load or Generate 144-Token Cache
@@ -446,11 +542,33 @@ def train_token_world_model_v2(cfg: Config, resume_from: str | None = None):
     tokens_past   = cache["tokens_past"]
     tokens_future = cache["tokens_future"]
     waypoints     = cache["waypoints"]
-    ego_speed     = cache["ego_speed"]
-    ego_yaw_rate  = cache["ego_yaw_rate"]
     scene_names   = cache["scene_names"]
     dt            = cache.get("dt", 0.5)
     horizon_s     = cache.get("horizon_s", 1.5)
+
+    # Action conditioning selection (Causal vs Oracle vs None)
+    if cfg.action_mode == "causal_past":
+        if "past_speed" in cache:
+            ego_speed = cache["past_speed"].clone()
+            ego_yaw_rate = cache["past_yaw_rate"].clone()
+            print(f"  [Action] Loaded CAUSAL past-step motion (past_speed, past_yaw_rate). Zero future leakage.")
+        else:
+            ego_speed = cache["ego_speed"].clone()
+            ego_yaw_rate = cache["ego_yaw_rate"].clone()
+            print(f"  [Action] CAUTION: 'past_speed' not in cache; using 'ego_speed'. Re-extract cache for separate past motion.")
+    elif cfg.action_mode == "oracle_future":
+        if "fut_speed" in cache:
+            ego_speed = cache["fut_speed"].clone()
+            ego_yaw_rate = cache["fut_yaw_rate"].clone()
+            print(f"  [Action] Loaded ORACLE future motion (fut_speed, fut_yaw_rate).")
+        else:
+            ego_speed = cache["ego_speed"].clone()
+            ego_yaw_rate = cache["ego_yaw_rate"].clone()
+            print(f"  [Action] Using 'ego_speed' as oracle future motion.")
+    else:  # "none"
+        ego_speed = torch.zeros(len(tokens_past), dtype=torch.float32)
+        ego_yaw_rate = torch.zeros(len(tokens_past), dtype=torch.float32)
+        print(f"  [Action] UNCONDITIONED mode (zero action tokens).")
 
     print(f"\n[Data] Cache Loaded:")
     print(f"  Pairs count    : {len(tokens_past)} pairs across {len(set(scene_names))} scenes")
@@ -488,13 +606,41 @@ def train_token_world_model_v2(cfg: Config, resume_from: str | None = None):
     mu_tokens_train = tokens_future[train_mask].float().mean(dim=0, keepdim=True).to(device)
     mu_wps_train    = waypoints[train_mask].mean(dim=0, keepdim=True)
 
-    # Build DataLoaders
+    # Action Standardization strictly using train-set statistics (Point 4 fix)
+    action_stats = None
+    if cfg.standardize_actions and cfg.action_mode != "none":
+        tr_spd = ego_speed[train_mask].float()
+        tr_yaw = ego_yaw_rate[train_mask].float()
+        spd_m = float(tr_spd.mean())
+        spd_s = float(tr_spd.std().clamp(min=1e-3))
+        yaw_m = float(tr_yaw.mean())
+        yaw_s = float(tr_yaw.std().clamp(min=1e-4))
+        action_stats = {
+            "spd_mean": spd_m,
+            "spd_std":  spd_s,
+            "yaw_mean": yaw_m,
+            "yaw_std":  yaw_s,
+        }
+        print(f"\n[Action Normalization]")
+        print(f"  Train Speed Mean/Std : {spd_m:.2f} m/s / {spd_s:.2f} m/s")
+        print(f"  Train Yaw Mean/Std   : {yaw_m:.4f} rad/s / {yaw_s:.4f} rad/s")
+        ego_speed = (ego_speed.float() - spd_m) / spd_s
+        ego_yaw_rate = (ego_yaw_rate.float() - yaw_m) / yaw_s
+        print(f"  Action vectors standardized to N(0, 1) across dataset.")
+
+    # Integer scene IDs for Scene-Masked InfoNCE (Point 5 fix)
+    unique_scenes = sorted(list(set(scene_names)))
+    scene_to_id = {s: i for i, s in enumerate(unique_scenes)}
+    scene_ids = torch.tensor([scene_to_id[s] for s in scene_names], dtype=torch.long)
+
+    # Build DataLoaders with scene IDs
     train_ds = TensorDataset(
         tokens_past[train_mask],
         tokens_future[train_mask],
         waypoints[train_mask],
         ego_speed[train_mask],
         ego_yaw_rate[train_mask],
+        scene_ids[train_mask],
     )
     val_ds = TensorDataset(
         tokens_past[val_mask],
@@ -502,6 +648,7 @@ def train_token_world_model_v2(cfg: Config, resume_from: str | None = None):
         waypoints[val_mask],
         ego_speed[val_mask],
         ego_yaw_rate[val_mask],
+        scene_ids[val_mask],
     )
 
     train_loader = DataLoader(
@@ -531,6 +678,9 @@ def train_token_world_model_v2(cfg: Config, resume_from: str | None = None):
         predictor_type=cfg.predictor_type,
         use_action_cond=cfg.use_action_cond,
         action_embed_dim=cfg.action_embed_dim,
+        use_rope=cfg.use_rope,
+        frame_causal=cfg.frame_causal,
+        use_residual_decoder=cfg.use_residual_decoder,
         asymmetric_stop_grad=cfg.asymmetric_stop_grad,
         load_encoder=False,
     ).to(device)
@@ -542,7 +692,7 @@ def train_token_world_model_v2(cfg: Config, resume_from: str | None = None):
     print(f"  Trajectory Decoder : Multimodal (K={cfg.num_modes} modes, {sum(p.numel() for p in model.trajectory_decoder.parameters()):,} params)")
     print(f"  Velocity Probe     : Linear Probe ({sum(p.numel() for p in model.velocity_probe.parameters()):,} params)")
     print(f"  Total Trainable    : {sum(p.numel() for p in trainable_params):,} params ({sum(p.numel() for p in trainable_params)*4/(1024**2):.2f} MB FP32)")
-    print(f"  Action Conditioned : {cfg.use_action_cond} ([v_x, omega_z])")
+    print(f"  Action Conditioned : {cfg.use_action_cond} ([v_x, omega_z], Mode: {cfg.action_mode})")
     print(f"  Gradient Isolation : {cfg.asymmetric_stop_grad} (WA-JEPA stop-gradient)")
 
     optimizer = torch.optim.AdamW(trainable_params, lr=cfg.lr, weight_decay=cfg.weight_decay)
@@ -557,6 +707,25 @@ def train_token_world_model_v2(cfg: Config, resume_from: str | None = None):
         return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
 
     scheduler = get_cosine_warmup_scheduler(optimizer, cfg.warmup_epochs, cfg.epochs)
+
+    # Resume handling (restoring model, optimizer, scheduler, and starting epoch)
+    start_epoch = 1
+    best_val_metric = float("inf") if cfg.select_metric in ["val_ade", "val_loss"] else -float("inf")
+    if resume_from and os.path.exists(resume_from):
+        print(f"\n[Resume] Loading checkpoint from: {resume_from}")
+        ckpt = torch.load(resume_from, map_location=device, weights_only=False)
+        model.predictor.load_state_dict(ckpt["predictor"])
+        model.trajectory_decoder.load_state_dict(ckpt["trajectory_decoder"])
+        model.velocity_probe.load_state_dict(ckpt["velocity_probe"])
+        if "optimizer_state" in ckpt:
+            optimizer.load_state_dict(ckpt["optimizer_state"])
+            print("  [Resume] Successfully restored optimizer state.")
+        if "scheduler_state" in ckpt:
+            scheduler.load_state_dict(ckpt["scheduler_state"])
+            print("  [Resume] Successfully restored scheduler state.")
+        start_epoch = ckpt.get("epoch", 0) + 1
+        best_val_metric = ckpt.get("metrics", {}).get("best_metric_val", best_val_metric)
+        print(f"  [Resume] Resuming training from epoch {start_epoch}.")
 
     # 4. Compute Validation Baselines for benchmark context
     val_past_f   = tokens_past[val_mask].float()
@@ -586,16 +755,15 @@ def train_token_world_model_v2(cfg: Config, resume_from: str | None = None):
     os.makedirs(cfg.tb_dir, exist_ok=True)
     writer = SummaryWriter(log_dir=cfg.tb_dir)
 
-    log_csv = os.path.join(_PROJECT_ROOT, "results", "training_log_token_v2.csv")
-    with open(log_csv, "w", newline="") as f:
-        writer_csv = csv.DictWriter(f, fieldnames=[
-            "epoch", "train_loss", "val_loss", "val_token_r2", "val_cos_sim", "val_r_delta",
-            "val_ade", "val_oracle_ade", "val_fde", "val_vel_mse", "lr", "time_s"
-        ])
-        writer_csv.writeheader()
-
-    best_val_ade = float("inf")
-    best_val_r2 = -float("inf")
+    tag = f"_{cfg.run_tag}" if cfg.run_tag else ""
+    log_csv = os.path.join(cfg.save_dir, f"train_{cfg.predictor_type}{tag}.csv")
+    if not (resume_from and os.path.exists(log_csv)):
+        with open(log_csv, "w", newline="") as f:
+            writer_csv = csv.DictWriter(f, fieldnames=[
+                "epoch", "train_loss", "val_loss", "val_token_r2", "val_cos_sim", "val_r_delta",
+                "val_ade", "val_oracle_ade", "val_fde", "val_vel_mse", "lr", "time_s"
+            ])
+            writer_csv.writeheader()
 
     print(f"\n[Training Loop — {cfg.epochs} Epochs | Engine: {cfg.predictor_type.upper()}]\n")
     print(f"{'Epoch':>5} | {'TrLoss':>7} | {'ValLoss':>7} | {'Token R²':>9} | {'Cos Sim':>8} | {'R_Δ':>6} | "
@@ -604,62 +772,34 @@ def train_token_world_model_v2(cfg: Config, resume_from: str | None = None):
 
     t_start = time.time()
 
-    for epoch in range(1, cfg.epochs + 1):
+    for epoch in range(start_epoch, cfg.epochs + 1):
         t0 = time.time()
         model.train()
 
         total_loss_sum = 0.0
         n_samples = 0
 
-        for b_past, b_fut, b_wps, b_spd, b_yaw in train_loader:
+        for b_past, b_fut, b_wps, b_spd, b_yaw, b_sids in train_loader:
             b_past = b_past.to(device).float()
             b_fut  = b_fut.to(device).float()
             b_wps  = b_wps.to(device)
             b_spd  = b_spd.to(device)
             b_yaw  = b_yaw.to(device)
+            b_sids = b_sids.to(device)
             B = b_past.shape[0]
 
-            actions = torch.stack([b_spd, b_yaw], dim=-1) if cfg.use_action_cond else None
-
-            pred_tokens, pred_wps, pred_vel, mode_logits = model.forward_from_tokens(
-                b_past, actions=actions, return_all_modes=True
+            loss_dict = compute_v2_losses(
+                model=model,
+                b_past=b_past,
+                b_fut=b_fut,
+                b_wps=b_wps,
+                b_spd=b_spd,
+                b_yaw=b_yaw,
+                b_scene_ids=b_sids,
+                cfg=cfg,
+                device=device,
             )
-
-            # 1. Feature alignment loss (Auto-JEPA Eq 8)
-            norm_pred = F.layer_norm(pred_tokens, (pred_tokens.size(-1),))
-            norm_target = F.layer_norm(b_fut, (b_fut.size(-1),))
-            loss_feat = F.smooth_l1_loss(norm_pred, norm_target, beta=1.0)
-
-            # 2. Token-wise cosine alignment loss (Auto-JEPA Eq 9)
-            cos_sim = F.cosine_similarity(pred_tokens, b_fut, dim=-1)
-            loss_cos = (1.0 - cos_sim).mean()
-
-            # 3. Batch-level InfoNCE contrastive loss (Auto-JEPA Eq 11)
-            q_vec = F.normalize(pred_tokens.flatten(1), p=2, dim=-1)
-            k_vec = F.normalize(b_fut.flatten(1), p=2, dim=-1)
-            nce_logits = torch.matmul(q_vec, k_vec.T) / cfg.nce_temp
-            labels = torch.arange(B, device=device)
-            loss_nce = F.cross_entropy(nce_logits, labels)
-
-            # 4. Change-Magnitude Ratio Regularizer (WA-JEPA Eq 25)
-            delta_pred = torch.norm(pred_tokens - b_past, dim=-1).mean()
-            delta_true = torch.norm(b_fut - b_past, dim=-1).mean()
-            r_delta = delta_pred / (delta_true + 1e-6)
-            loss_change_mag = torch.abs(r_delta - 1.0)
-
-            # 5. Multimodal Winner-Takes-All Trajectory Loss (Drive-JEPA)
-            loss_traj, wta_loss, cls_loss = winner_takes_all_traj_loss(pred_wps, mode_logits, b_wps)
-
-            # 6. Velocity Probe Loss
-            gt_vel = torch.stack([b_spd, b_yaw], dim=-1)
-            loss_vel = F.mse_loss(pred_vel, gt_vel)
-
-            loss_total = cfg.lambda_feat * loss_feat + \
-                         cfg.lambda_cos  * loss_cos + \
-                         cfg.lambda_nce  * loss_nce + \
-                         cfg.lambda_change_mag * loss_change_mag + \
-                         cfg.lambda_traj * loss_traj + \
-                         cfg.lambda_vel  * loss_vel
+            loss_total = loss_dict["loss_total"]
 
             optimizer.zero_grad()
             loss_total.backward()
@@ -686,50 +826,32 @@ def train_token_world_model_v2(cfg: Config, resume_from: str | None = None):
         val_gt_vel_list      = []
 
         with torch.no_grad():
-            for b_past, b_fut, b_wps, b_spd, b_yaw in val_loader:
+            for b_past, b_fut, b_wps, b_spd, b_yaw, b_sids in val_loader:
                 b_past = b_past.to(device).float()
                 b_fut  = b_fut.to(device).float()
                 b_wps  = b_wps.to(device)
                 b_spd  = b_spd.to(device)
                 b_yaw  = b_yaw.to(device)
+                b_sids = b_sids.to(device)
                 B = b_past.shape[0]
 
-                actions = torch.stack([b_spd, b_yaw], dim=-1) if cfg.use_action_cond else None
-
-                pred_tokens, pred_wps, pred_vel, mode_logits = model.forward_from_tokens(
-                    b_past, actions=actions, return_all_modes=True
+                loss_dict = compute_v2_losses(
+                    model=model,
+                    b_past=b_past,
+                    b_fut=b_fut,
+                    b_wps=b_wps,
+                    b_spd=b_spd,
+                    b_yaw=b_yaw,
+                    b_scene_ids=b_sids,
+                    cfg=cfg,
+                    device=device,
                 )
+                val_loss_sum += loss_dict["loss_total"].item() * B
 
-                # Auto-JEPA & WA-JEPA validation loss
-                norm_pred = F.layer_norm(pred_tokens, (pred_tokens.size(-1),))
-                norm_target = F.layer_norm(b_fut, (b_fut.size(-1),))
-                loss_feat = F.smooth_l1_loss(norm_pred, norm_target, beta=1.0)
-                cos_sim = F.cosine_similarity(pred_tokens, b_fut, dim=-1)
-                loss_cos = (1.0 - cos_sim).mean()
-
-                q_vec = F.normalize(pred_tokens.flatten(1), p=2, dim=-1)
-                k_vec = F.normalize(b_fut.flatten(1), p=2, dim=-1)
-                nce_logits = torch.matmul(q_vec, k_vec.T) / cfg.nce_temp
-                labels = torch.arange(B, device=device)
-                loss_nce = F.cross_entropy(nce_logits, labels)
-
-                delta_pred = torch.norm(pred_tokens - b_past, dim=-1).mean()
-                delta_true = torch.norm(b_fut - b_past, dim=-1).mean()
-                r_delta = delta_pred / (delta_true + 1e-6)
-                loss_change_mag = torch.abs(r_delta - 1.0)
-
-                loss_traj, wta_loss, cls_loss = winner_takes_all_traj_loss(pred_wps, mode_logits, b_wps)
-                gt_vel = torch.stack([b_spd, b_yaw], dim=-1)
-                loss_vel = F.mse_loss(pred_vel, gt_vel)
-
-                loss_total = cfg.lambda_feat * loss_feat + \
-                             cfg.lambda_cos  * loss_cos + \
-                             cfg.lambda_nce  * loss_nce + \
-                             cfg.lambda_change_mag * loss_change_mag + \
-                             cfg.lambda_traj * loss_traj + \
-                             cfg.lambda_vel  * loss_vel
-
-                val_loss_sum += loss_total.item() * B
+                pred_tokens = loss_dict["pred_tokens"]
+                pred_wps = loss_dict["pred_wps"]
+                mode_logits = loss_dict["mode_logits"]
+                pred_vel = loss_dict["pred_vel"]
 
                 # Top-1 Most Confident Mode
                 best_mode = torch.argmax(mode_logits, dim=-1)
@@ -740,6 +862,8 @@ def train_token_world_model_v2(cfg: Config, resume_from: str | None = None):
                 l1_dists = torch.norm(pred_wps - b_wps.unsqueeze(1), dim=-1).mean(dim=-1)
                 oracle_mode = torch.argmin(l1_dists, dim=1)
                 oracle_wps = pred_wps[batch_idx, oracle_mode]
+
+                gt_vel = torch.stack([b_spd, b_yaw], dim=-1)
 
                 val_pred_tokens_list.append(pred_tokens.cpu())
                 val_fut_tokens_list.append(b_fut.cpu())
@@ -813,53 +937,98 @@ def train_token_world_model_v2(cfg: Config, resume_from: str | None = None):
         writer.add_scalar("trajectory/val_fde", val_fde, epoch)
         writer.add_scalar("velocity/val_mse", val_vel_mse, epoch)
 
-        # Save Best Checkpoint (based on validation Top-1 ADE or R2)
-        is_best = (val_ade < best_val_ade) or (val_token_r2 > best_val_r2)
-        if is_best:
-            if val_ade < best_val_ade: best_val_ade = val_ade
-            if val_token_r2 > best_val_r2: best_val_r2 = val_token_r2
+        # Checkpoint selection strictly by cfg.select_metric (Point 2 fix)
+        if cfg.select_metric == "val_ade":
+            is_best = val_ade < best_val_metric
+            if is_best: best_val_metric = val_ade
+        elif cfg.select_metric == "val_token_r2":
+            is_best = val_token_r2 > best_val_metric
+            if is_best: best_val_metric = val_token_r2
+        elif cfg.select_metric == "val_loss":
+            is_best = val_loss < best_val_metric
+            if is_best: best_val_metric = val_loss
+        else:
+            is_best = val_ade < best_val_metric
+            if is_best: best_val_metric = val_ade
 
-            best_ckpt_path = os.path.join(cfg.save_dir, "best_model.pt")
-            pred_cfg = TokenPredictorConfig(
-                in_dim=cfg.embed_dim,
-                hidden_dim=cfg.predictor_hidden_dim,
-                depth=cfg.predictor_depth,
-                num_heads=cfg.predictor_heads,
-                predictor_type=cfg.predictor_type,
-                use_action_cond=cfg.use_action_cond,
-                action_embed_dim=cfg.action_embed_dim,
-            )
-            dec_cfg = TrajectoryDecoderConfig(
-                in_dim=cfg.embed_dim,
-                num_queries=cfg.num_waypoints,
-                horizon_seconds=horizon_s,
-                num_modes=cfg.num_modes,
-                use_multimodal=True,
-            )
-            payload = token_model_checkpoint_payload(
+        tag = f"_{cfg.run_tag}" if cfg.run_tag else ""
+        best_ckpt_path = os.path.join(cfg.save_dir, f"best_model_{cfg.predictor_type}{tag}.pt")
+        last_ckpt_path = os.path.join(cfg.save_dir, f"last_model_{cfg.predictor_type}{tag}.pt")
+
+        pred_cfg = TokenPredictorConfig(
+            in_dim=cfg.embed_dim,
+            hidden_dim=cfg.predictor_hidden_dim,
+            depth=cfg.predictor_depth,
+            num_heads=cfg.predictor_heads,
+            predictor_type=cfg.predictor_type,
+            use_action_cond=cfg.use_action_cond,
+            action_embed_dim=cfg.action_embed_dim,
+            use_rope=cfg.use_rope,
+            frame_causal=cfg.frame_causal,
+            action_mode=cfg.action_mode,
+            standardize_actions=cfg.standardize_actions,
+            action_stats=action_stats,
+        )
+        dec_cfg = TrajectoryDecoderConfig(
+            in_dim=cfg.embed_dim,
+            num_queries=cfg.num_waypoints,
+            horizon_seconds=horizon_s,
+            num_modes=cfg.num_modes,
+            use_multimodal=True,
+            use_residual=cfg.use_residual_decoder,
+        )
+
+        metrics_payload = {
+            "val_loss": val_loss,
+            "val_token_r2": val_token_r2,
+            "val_cos_sim": val_cos_sim,
+            "val_r_delta": val_r_delta,
+            "val_ade": val_ade,
+            "val_oracle_ade": val_oracle_ade,
+            "val_fde": val_fde,
+            "val_vel_mse": val_vel_mse,
+            "select_metric": cfg.select_metric,
+            "best_metric_val": best_val_metric,
+        }
+
+        # Always save last checkpoint with optimizer and scheduler state for full resume support
+        last_payload = token_model_checkpoint_payload(
+            model=model,
+            predictor_cfg=pred_cfg,
+            decoder_cfg=dec_cfg,
+            epoch=epoch,
+            metrics=metrics_payload,
+            run_info={
+                "model_type": "token_v2",
+                "predictor_type": cfg.predictor_type,
+                "use_action_cond": cfg.use_action_cond,
+                "action_mode": cfg.action_mode,
+            },
+            optimizer_state=optimizer.state_dict(),
+            scheduler_state=scheduler.state_dict(),
+            action_stats=action_stats,
+        )
+        torch.save(last_payload, last_ckpt_path)
+
+        if is_best:
+            best_payload = token_model_checkpoint_payload(
                 model=model,
                 predictor_cfg=pred_cfg,
                 decoder_cfg=dec_cfg,
                 epoch=epoch,
-                metrics={
-                    "val_loss": val_loss,
-                    "val_token_r2": val_token_r2,
-                    "val_cos_sim": val_cos_sim,
-                    "val_r_delta": val_r_delta,
-                    "val_ade": val_ade,
-                    "val_oracle_ade": val_oracle_ade,
-                    "val_fde": val_fde,
-                    "val_vel_mse": val_vel_mse,
-                },
+                metrics=metrics_payload,
                 run_info={
                     "model_type": "token_v2",
                     "predictor_type": cfg.predictor_type,
                     "use_action_cond": cfg.use_action_cond,
-                }
+                    "action_mode": cfg.action_mode,
+                },
+                action_stats=action_stats,
             )
-            torch.save(payload, best_ckpt_path)
-            engine_ckpt_path = os.path.join(cfg.save_dir, f"best_model_{cfg.predictor_type}.pt")
-            torch.save(payload, engine_ckpt_path)
+            torch.save(best_payload, best_ckpt_path)
+            if not cfg.run_tag:
+                torch.save(best_payload, os.path.join(cfg.save_dir, "best_model.pt"))
+            print(f"  ★ New best model ({cfg.select_metric}={best_val_metric:.4f}) saved -> {best_ckpt_path}")
 
     total_time = time.time() - t_start
     print(f"\n{'='*78}")
@@ -1074,6 +1243,16 @@ if __name__ == "__main__":
     parser.add_argument("--predictor_type", type=str, default=None, choices=["custom_ac", "meta_ac"], help="Predictor architecture engine: custom_ac (Candidate A) or meta_ac (Candidate B - Meta V-JEPA 2-AC)")
     parser.add_argument("--token_cache_path", type=str, default=None, help="Path to 144-token cache file (.pt)")
     parser.add_argument("--resume", type=str, default=None, help="Path to checkpoint to resume training from")
+    # Audit hardening CLI options
+    parser.add_argument("--action_mode", type=str, default=None, choices=["causal_past", "oracle_future", "none"], help="Action conditioning mode")
+    parser.add_argument("--standardize_actions", action=argparse.BooleanOptionalAction, default=None, help="Standardize actions to mean=0, std=1")
+    parser.add_argument("--select_metric", type=str, default=None, choices=["val_ade", "val_token_r2", "val_loss"], help="Metric to select best model")
+    parser.add_argument("--frame_causal", action=argparse.BooleanOptionalAction, default=None, help="Causal attention mask for Meta predictor")
+    parser.add_argument("--use_rope", action=argparse.BooleanOptionalAction, default=None, help="Rotary Position Embeddings for Meta predictor")
+    parser.add_argument("--mask_same_scene_nce", action=argparse.BooleanOptionalAction, default=None, help="Mask out same-scene pairs in InfoNCE")
+    parser.add_argument("--lambda_change_mag", type=float, default=None, help="Weight for change magnitude loss (0.0 to disable)")
+    parser.add_argument("--use_residual_decoder", action=argparse.BooleanOptionalAction, default=None, help="Residual waypoint decoding from CV path")
+    parser.add_argument("--run_tag", type=str, default=None, help="Tag suffix for output filenames")
     args = parser.parse_args()
 
     cfg = Config()
@@ -1089,5 +1268,14 @@ if __name__ == "__main__":
     if args.seed       is not None: cfg.seed       = args.seed
     if args.split_mode is not None: cfg.split_mode = args.split_mode
     if args.use_sweeps is not None: cfg.use_sweeps = args.use_sweeps
+    if args.action_mode is not None: cfg.action_mode = args.action_mode
+    if args.standardize_actions is not None: cfg.standardize_actions = args.standardize_actions
+    if args.select_metric is not None: cfg.select_metric = args.select_metric
+    if args.frame_causal is not None: cfg.frame_causal = args.frame_causal
+    if args.use_rope is not None: cfg.use_rope = args.use_rope
+    if args.mask_same_scene_nce is not None: cfg.mask_same_scene_nce = args.mask_same_scene_nce
+    if args.lambda_change_mag is not None: cfg.lambda_change_mag = args.lambda_change_mag
+    if args.use_residual_decoder is not None: cfg.use_residual_decoder = args.use_residual_decoder
+    if args.run_tag is not None: cfg.run_tag = args.run_tag
 
     train(cfg, resume_from=args.resume)

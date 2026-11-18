@@ -72,8 +72,10 @@ def evaluate_test_set(
     version: str | None = None,
     cache_path: str | None = None,
     ckpt_path: str | None = None,
+    compare_ckpt: str | None = None,
     non_overlapping: bool = False,
     n_boot: int = 1000,
+    batch_size: int = 64,
 ):
     set_seed(7)
     device = get_device()
@@ -148,10 +150,19 @@ def evaluate_test_set(
         tokens_past   = cache["tokens_past"].float()
         tokens_future = cache["tokens_future"].float()
         waypoints     = cache["waypoints"]
-        ego_speed     = cache["ego_speed"]
-        ego_yaw_rate  = cache["ego_yaw_rate"]
+        scene_names   = cache["scene_names"]
 
-        tr_past, tr_future = tokens_past[train_mask], tokens_future[train_mask]
+        # Action conditioning selection (Causal vs Oracle vs None)
+        if "past_speed" in cache:
+            ego_speed = cache["past_speed"].clone()
+            ego_yaw_rate = cache["past_yaw_rate"].clone()
+            print("  [Action Mode] Loaded CAUSAL past motion (past_speed, past_yaw_rate). Zero future leakage.")
+        else:
+            ego_speed = cache["ego_speed"].clone()
+            ego_yaw_rate = cache["ego_yaw_rate"].clone()
+            print("  [Action Mode] WARNING: Cache has no separate 'past_speed'; falling back to 'ego_speed'.")
+
+        tr_past, tr_future = tokens_past[train_mask], tokens_future[test_mask] if False else (tokens_past[train_mask], tokens_future[train_mask])
         te_past, te_future = tokens_past[test_mask], tokens_future[test_mask]
 
         tr_wps, te_wps = waypoints[train_mask], waypoints[test_mask]
@@ -162,32 +173,75 @@ def evaluate_test_set(
         print(f"  Test Pairs       : {len(te_past)} pairs across {len(test_scenes)} scenes (HELD-OUT, Non-Overlapping={non_overlapping})")
 
         # Compute training centroid strictly on training scenes
-        mu_train = tr_future.mean(dim=0, keepdim=True)
+        mu_train = tokens_future[train_mask].float().mean(dim=0, keepdim=True)
 
         # Load TokenPredictor, TrajectoryDecoder, VelocityProbe with config provenance
         model_v2, pred_cfg, dec_cfg, _ = load_token_world_model(ckpt_path, device=device, load_encoder=False)
-        predictor = model_v2.predictor
-        trajectory_decoder = model_v2.trajectory_decoder
-        velocity_probe = model_v2.velocity_probe
 
-        # Inference on Test Set
-        with torch.no_grad():
-            actions = torch.stack([te_speeds, te_yaw_rates], dim=-1).to(device) if getattr(pred_cfg, "use_action_cond", True) else None
-            res = model_v2.forward_from_tokens(te_past.to(device), actions=actions, return_all_modes=True)
-            te_pred_tokens  = res[0].cpu()
-            te_pred_wps_all = res[1].cpu()
-            te_pred_vel     = res[2].cpu()
-            te_mode_logits  = res[3].cpu()
+        # Standardize test actions if trained with action standardization
+        action_stats = ckpt.get("action_stats", getattr(pred_cfg, "action_stats", None))
+        if getattr(pred_cfg, "standardize_actions", True) and action_stats is not None:
+            te_spd_in = (te_speeds.float() - action_stats["spd_mean"]) / action_stats["spd_std"]
+            te_yaw_in = (te_yaw_rates.float() - action_stats["yaw_mean"]) / action_stats["yaw_std"]
+            print(f"  [Action Normalization] Test actions standardized using checkpoint stats (μ_spd={action_stats['spd_mean']:.2f}, σ_spd={action_stats['spd_std']:.2f}).")
+        else:
+            te_spd_in, te_yaw_in = te_speeds.float(), te_yaw_rates.float()
 
-            # Top-1 Most Confident Mode
-            best_mode = torch.argmax(te_mode_logits, dim=-1)
-            b_idx = torch.arange(len(te_past))
-            te_pred_wps = te_pred_wps_all[b_idx, best_mode]
+        test_actions = torch.stack([te_spd_in, te_yaw_in], dim=-1).to(device) if getattr(pred_cfg, "use_action_cond", True) else None
 
-            # Best-of-K Oracle Mode (Drive-JEPA / Auto-JEPA standard)
-            l1_d = torch.norm(te_pred_wps_all - te_wps.unsqueeze(1), dim=-1).mean(dim=-1)
-            oracle_mode = torch.argmin(l1_d, dim=1)
-            te_pred_wps_oracle = te_pred_wps_all[b_idx, oracle_mode]
+        # Batched inference helper to prevent memory spikes (Point 8 fix)
+        def run_batched_inference(model, past_t, acts, bsz=batch_size):
+            p_tok, p_wps_all, p_vel, m_log = [], [], [], []
+            with torch.no_grad():
+                for i in range(0, len(past_t), bsz):
+                    b_p = past_t[i:i+bsz].to(device)
+                    b_a = acts[i:i+bsz].to(device) if acts is not None else None
+                    res = model.forward_from_tokens(b_p, actions=b_a, return_all_modes=True)
+                    p_tok.append(res[0].cpu())
+                    p_wps_all.append(res[1].cpu())
+                    p_vel.append(res[2].cpu())
+                    m_log.append(res[3].cpu())
+            all_tok = torch.cat(p_tok, dim=0)
+            all_w_all = torch.cat(p_wps_all, dim=0)
+            all_v = torch.cat(p_vel, dim=0)
+            all_l = torch.cat(m_log, dim=0)
+            best_m = torch.argmax(all_l, dim=-1)
+            b_idx = torch.arange(len(past_t))
+            best_w = all_w_all[b_idx, best_m]
+            return all_tok, best_w, all_w_all, all_v, all_l
+
+        # Run Batched Inference on Test Set
+        te_pred_tokens, te_pred_wps, te_pred_wps_all, te_pred_vel, te_mode_logits = run_batched_inference(
+            model_v2, te_past, acts=test_actions, bsz=batch_size
+        )
+
+        # Best-of-K Oracle Mode (Drive-JEPA / Auto-JEPA standard)
+        b_idx = torch.arange(len(te_past))
+        l1_d = torch.norm(te_pred_wps_all - te_wps.unsqueeze(1), dim=-1).mean(dim=-1)
+        oracle_mode = torch.argmin(l1_d, dim=1)
+        te_pred_wps_oracle = te_pred_wps_all[b_idx, oracle_mode]
+
+        # Action-Shuffle Test (Assessing reliance on action tokens vs scene features)
+        action_shuffle_metrics = None
+        if test_actions is not None:
+            g_perm = torch.Generator().manual_seed(42)
+            perm = torch.randperm(len(test_actions), generator=g_perm)
+            shuf_actions = test_actions[perm]
+            shuf_tokens, shuf_wps, _, _, _ = run_batched_inference(
+                model_v2, te_past, acts=shuf_actions, bsz=batch_size
+            )
+            shuf_ade = compute_ade(shuf_wps, te_wps)
+            shuf_fde = compute_fde(shuf_wps, te_wps)
+            shuf_r2  = token_r2_score(shuf_tokens, te_future, mu=mu_train)
+            shuf_cos = F.cosine_similarity(shuf_tokens, te_future, dim=-1).mean().item()
+            ade_baseline_pred = compute_ade(te_pred_wps, te_wps)
+            action_shuffle_metrics = {
+                "ade_shuffled": round(shuf_ade, 3),
+                "fde_shuffled": round(shuf_fde, 3),
+                "token_r2_shuffled": round(shuf_r2, 4),
+                "cos_sim_shuffled": round(shuf_cos, 4),
+                "ade_degradation": round(shuf_ade - ade_baseline_pred, 3),
+            }
 
         # 1. Latent Token Baselines & Model
         # A) Predict-the-Mean
@@ -210,8 +264,7 @@ def evaluate_test_set(
         l1_shrink   = token_smooth_l1_error(pred_shrink, te_future)
         r2_shrink   = token_r2_score(pred_shrink, te_future, mu=mu_train)
 
-        # D) Token Ridge (Per-token linear regression with L2 regularization)
-        # Reshape to 2D pooled token representation for Ridge fit
+        # D) Fair Token Ridge (Per-token linear regression evaluated on pooled tokens)
         x_tr_pooled = tr_past.mean(dim=1).numpy()
         y_tr_pooled = tr_future.mean(dim=1).numpy()
         x_te_pooled = te_past.mean(dim=1).numpy()
@@ -223,7 +276,12 @@ def evaluate_test_set(
         r2_ridge = r2_score_latent(pred_ridge_pooled, torch.from_numpy(y_te_pooled).float(), mu=mu_train.mean(dim=1))
         mse_ridge = float(np.mean((pred_ridge_pooled.numpy() - y_te_pooled) ** 2))
 
-        # E) TokenPredictor V2 (Ours)
+        # Model pooled token representation for apples-to-apples Ridge comparison
+        pred_model_pooled = te_pred_tokens.mean(dim=1)
+        r2_model_pooled = r2_score_latent(pred_model_pooled, torch.from_numpy(y_te_pooled).float(), mu=mu_train.mean(dim=1))
+        mse_model_pooled = float(np.mean((pred_model_pooled.numpy() - y_te_pooled) ** 2))
+
+        # E) TokenPredictor V2 (Ours) - Full 144 spatio-temporal tokens
         mse_pred = token_mse_error(te_pred_tokens, te_future)
         l1_pred  = token_smooth_l1_error(te_pred_tokens, te_future)
         r2_pred  = token_r2_score(te_pred_tokens, te_future, mu=mu_train)
@@ -239,10 +297,21 @@ def evaluate_test_set(
         ade_mean = compute_ade(wps_mean, te_wps)
         fde_mean = compute_fde(wps_mean, te_wps)
 
-        # Constant Velocity (Ego Odometry)
-        wps_cv = constant_velocity_trajectory(te_speeds, te_yaw_rates, dt=dt, num_steps=3)
-        ade_cv = compute_ade(wps_cv, te_wps)
-        fde_cv = compute_fde(wps_cv, te_wps)
+        # Constant Velocity from Causal Past Motion
+        dt_test = float(cache["dt_past"][test_mask].mean()) if "dt_past" in cache else dt
+        wps_cv_causal = constant_velocity_trajectory(te_speeds, te_yaw_rates, dt=dt_test, num_steps=3)
+        ade_cv_causal = compute_ade(wps_cv_causal, te_wps)
+        fde_cv_causal = compute_fde(wps_cv_causal, te_wps)
+
+        # Constant Velocity from Oracle Future Action (if present)
+        ade_cv_oracle, fde_cv_oracle = None, None
+        if "fut_speed" in cache:
+            fut_s = cache["fut_speed"][test_mask]
+            fut_y = cache["fut_yaw_rate"][test_mask]
+            dt_fut_test = float(cache["dt_fut"][test_mask].mean()) if "dt_fut" in cache else dt_test
+            wps_cv_oracle = constant_velocity_trajectory(fut_s, fut_y, dt=dt_fut_test, num_steps=3)
+            ade_cv_oracle = compute_ade(wps_cv_oracle, te_wps)
+            fde_cv_oracle = compute_fde(wps_cv_oracle, te_wps)
 
         # LatentDrive Trajectory Decoder (Ours)
         ade_pred = compute_ade(te_pred_wps, te_wps)
@@ -255,46 +324,61 @@ def evaluate_test_set(
         r_delta_pred = d_p / max(d_t, 1e-6)
         cos_sim_pred = F.cosine_similarity(te_pred_tokens, te_future, dim=-1).mean().item()
 
-        # 3. Velocity Probe Evaluation
-        gt_speeds = te_speeds.numpy()
-        pred_speeds = te_pred_vel[:, 0].numpy()
-        speed_corr = float(pearsonr(gt_speeds, pred_speeds)[0]) if np.std(gt_speeds) > 1e-4 and np.std(pred_speeds) > 1e-4 else 0.0
-        speed_mse  = float(np.mean((gt_speeds - pred_speeds) ** 2))
+        # 3. Vehicle Dynamics Probe (de-standardized to physical units for honest reporting)
+        if getattr(pred_cfg, "standardize_actions", True) and action_stats is not None:
+            pred_speeds_phys = te_pred_vel[:, 0].numpy() * action_stats["spd_std"] + action_stats["spd_mean"]
+            pred_yaw_phys    = te_pred_vel[:, 1].numpy() * action_stats["yaw_std"] + action_stats["yaw_mean"]
+        else:
+            pred_speeds_phys = te_pred_vel[:, 0].numpy()
+            pred_yaw_phys    = te_pred_vel[:, 1].numpy()
 
-        gt_yaw = te_yaw_rates.numpy()
-        pred_yaw = te_pred_vel[:, 1].numpy()
-        yaw_corr = float(pearsonr(gt_yaw, pred_yaw)[0]) if np.std(gt_yaw) > 1e-4 and np.std(pred_yaw) > 1e-4 else 0.0
-        yaw_mse  = float(np.mean((gt_yaw - pred_yaw) ** 2))
+        gt_speeds_phys = te_speeds.numpy()
+        speed_corr = float(pearsonr(gt_speeds_phys, pred_speeds_phys)[0]) if np.std(gt_speeds_phys) > 1e-4 and np.std(pred_speeds_phys) > 1e-4 else 0.0
+        speed_mse  = float(np.mean((gt_speeds_phys - pred_speeds_phys) ** 2))
+
+        gt_yaw_phys = te_yaw_rates.numpy()
+        yaw_corr = float(pearsonr(gt_yaw_phys, pred_yaw_phys)[0]) if np.std(gt_yaw_phys) > 1e-4 and np.std(pred_yaw_phys) > 1e-4 else 0.0
+        yaw_mse  = float(np.mean((gt_yaw_phys - pred_yaw_phys) ** 2))
 
         # Print Publication Tables
         print(f"\n{'='*78}")
         print(f"  HELD-OUT TEST SET BENCHMARK (1.5s Horizon | N = {len(te_past)} pairs)")
         print(f"{'='*78}")
         print(f"\n--- 1. SPATIAL LATENT TOKEN SPACE (144 tokens x 768-D) ---")
-        print(f"{'Method':<28} | {'Token MSE':<10} | {'Smooth L1':<10} | {'Token R²':<10}")
-        print("-" * 66)
-        print(f"{'Predict-the-Mean':<28} | {mse_mean:<10.6f} | {l1_mean:<10.6f} | {r2_mean:<10.4f}")
-        print(f"{'Copy-the-Past (Static)':<28} | {mse_copy:<10.6f} | {l1_copy:<10.6f} | {r2_copy:<10.4f}")
-        print(f"{'Scalar Shrinkage (λ*=' + f'{lambda_star:.3f})':<28} | {mse_shrink:<10.6f} | {l1_shrink:<10.6f} | {r2_shrink:<10.4f}")
-        print(f"{'Linear Ridge (α=100)':<28} | {mse_ridge:<10.6f} | {'N/A':<10} | {r2_ridge:<10.4f}")
-        print(f"{'TokenPredictor (Ours)':<28} | {mse_pred:<10.6f} | {l1_pred:<10.6f} | {r2_pred:<10.4f} (Cos={cos_sim_pred:.3f}, R_Δ={r_delta_pred:.2f})")
-        print("-" * 66)
+        print(f"{'Method':<32} | {'Token MSE':<10} | {'Smooth L1':<10} | {'Token R²':<10}")
+        print("-" * 70)
+        print(f"{'Predict-the-Mean':<32} | {mse_mean:<10.6f} | {l1_mean:<10.6f} | {r2_mean:<10.4f}")
+        print(f"{'Copy-the-Past (Static)':<32} | {mse_copy:<10.6f} | {l1_copy:<10.6f} | {r2_copy:<10.4f}")
+        print(f"{'Scalar Shrinkage (λ*=' + f'{lambda_star:.3f})':<32} | {mse_shrink:<10.6f} | {l1_shrink:<10.6f} | {r2_shrink:<10.4f}")
+        print(f"{'Linear Ridge (768-D pooled)':<32} | {mse_ridge:<10.6f} | {'N/A':<10} | {r2_ridge:<10.4f}")
+        print(f"{'Predictor (768-D pooled)':<32} | {mse_model_pooled:<10.6f} | {'N/A':<10} | {r2_model_pooled:<10.4f}")
+        print(f"{'Predictor (144-token grid)':<32} | {mse_pred:<10.6f} | {l1_pred:<10.6f} | {r2_pred:<10.4f} (Cos={cos_sim_pred:.3f}, R_Δ={r_delta_pred:.2f})")
+        print("-" * 70)
 
         print(f"\n--- 2. METRIC PHYSICAL TRAJECTORY SPACE (K=3 waypoints at 0.5s, 1.0s, 1.5s) ---")
-        print(f"{'Method':<28} | {'ADE (meters)':<14} | {'FDE (meters)':<14}")
-        print("-" * 62)
-        print(f"{'Static Car (Zero Motion)':<28} | {ade_zero:<14.2f} | {fde_zero:<14.2f}")
-        print(f"{'Mean Trajectory':<28} | {ade_mean:<14.2f} | {fde_mean:<14.2f}")
-        print(f"{'Constant Velocity (Odometry)':<28} | {ade_cv:<14.2f} | {fde_cv:<14.2f}")
-        print(f"{'Trajectory Top-1 (Ours)':<28} | {ade_pred:<14.2f} | {fde_pred:<14.2f}")
-        print(f"{'Trajectory Best-of-6 (Ours)':<28} | {ade_oracle:<14.2f} | {fde_oracle:<14.2f}")
-        print("-" * 62)
+        print(f"{'Method':<32} | {'ADE (meters)':<14} | {'FDE (meters)':<14}")
+        print("-" * 66)
+        print(f"{'Static Car (Zero Motion)':<32} | {ade_zero:<14.2f} | {fde_zero:<14.2f}")
+        print(f"{'Mean Trajectory':<32} | {ade_mean:<14.2f} | {fde_mean:<14.2f}")
+        print(f"{'CV from Causal Past Motion':<32} | {ade_cv_causal:<14.2f} | {fde_cv_causal:<14.2f}")
+        if ade_cv_oracle is not None:
+            print(f"{'CV from Action (ORACLE)':<32} | {ade_cv_oracle:<14.2f} | {fde_cv_oracle:<14.2f}")
+        print(f"{'Trajectory Top-1 (Ours)':<32} | {ade_pred:<14.2f} | {fde_pred:<14.2f}")
+        print(f"{'Trajectory Best-of-6 (Ours)':<32} | {ade_oracle:<14.2f} | {fde_oracle:<14.2f}")
+        print("-" * 66)
 
-        print(f"\n--- 3. VEHICLE DYNAMICS PROBE ---")
+        if action_shuffle_metrics:
+            print(f"\n--- 3. ACTION-SHUFFLE SENSITIVITY TEST ---")
+            print(f"  Top-1 ADE (Aligned Actions)  : {ade_pred:.2f} m")
+            print(f"  Top-1 ADE (Shuffled Actions) : {action_shuffle_metrics['ade_shuffled']:.2f} m (Δ = +{action_shuffle_metrics['ade_degradation']:.2f} m)")
+            print(f"  Token R²  (Shuffled Actions) : {action_shuffle_metrics['token_r2_shuffled']:.4f}")
+            print(f"  Token Cos (Shuffled Actions) : {action_shuffle_metrics['cos_sim_shuffled']:.4f}")
+
+        print(f"\n--- 4. VEHICLE DYNAMICS PROBE ---")
         print(f"  Forward Speed v_x   : MSE = {speed_mse:.4f} (m/s)², Pearson r = {speed_corr:.4f}")
         print(f"  Steering Yaw Rate ω : MSE = {yaw_mse:.6f} (rad/s)², Pearson r = {yaw_corr:.4f}")
 
-        # 4. Scene-Level Bootstrap Confidence Intervals (95% CI)
+        # 5. Scene-Level Bootstrap Confidence Intervals (95% CI)
         test_scene_list = [scene_names[i] for i in range(len(scene_names)) if test_mask[i]]
 
         def ade_stat(idx):
@@ -302,14 +386,14 @@ def evaluate_test_set(
         def fde_stat(idx):
             return compute_fde(te_pred_wps[idx], te_wps[idx])
         def speed_stat(idx):
-            s_gt = gt_speeds[idx.numpy()]
-            s_p = pred_speeds[idx.numpy()]
+            s_gt = gt_speeds_phys[idx.numpy()]
+            s_p = pred_speeds_phys[idx.numpy()]
             if np.std(s_gt) > 1e-4 and np.std(s_p) > 1e-4:
                 return float(pearsonr(s_gt, s_p)[0])
             return 0.0
         def yaw_stat(idx):
-            y_gt = gt_yaw[idx.numpy()]
-            y_p = pred_yaw[idx.numpy()]
+            y_gt = gt_yaw_phys[idx.numpy()]
+            y_p = pred_yaw_phys[idx.numpy()]
             if np.std(y_gt) > 1e-4 and np.std(y_p) > 1e-4:
                 return float(pearsonr(y_gt, y_p)[0])
             return 0.0
@@ -319,11 +403,53 @@ def evaluate_test_set(
         ci_speed = scene_bootstrap_ci(speed_stat, test_scene_list, n_boot=n_boot)
         ci_yaw = scene_bootstrap_ci(yaw_stat, test_scene_list, n_boot=n_boot)
 
-        print(f"\n--- 4. STATISTICAL CONFIDENCE INTERVALS (95% Scene-Bootstrap, B={n_boot}) ---")
+        print(f"\n--- 5. STATISTICAL CONFIDENCE INTERVALS (95% Scene-Bootstrap, B={n_boot}) ---")
         print(f"  Trajectory ADE : {ci_ade['value']:.2f} m  [95% CI: {ci_ade['low']:.2f}, {ci_ade['high']:.2f}]")
         print(f"  Trajectory FDE : {ci_fde['value']:.2f} m  [95% CI: {ci_fde['low']:.2f}, {ci_fde['high']:.2f}]")
         print(f"  Speed v_x r    : {ci_speed['value']:.4f}     [95% CI: {ci_speed['low']:.4f}, {ci_speed['high']:.4f}]")
         print(f"  Yaw Rate ω_z r : {ci_yaw['value']:.4f}     [95% CI: {ci_yaw['low']:.4f}, {ci_yaw['high']:.4f}]")
+
+        # 6. Paired Model Comparison (--compare_ckpt)
+        paired_report = None
+        if compare_ckpt and os.path.exists(compare_ckpt):
+            print(f"\n--- 6. PAIRED MODEL COMPARISON (Hypothesis Testing) ---")
+            print(f"  Model A (Primary) : {os.path.basename(ckpt_path)}")
+            print(f"  Model B (Compare) : {os.path.basename(compare_ckpt)}")
+            model_b, pred_cfg_b, dec_cfg_b, ckpt_b = load_token_world_model(compare_ckpt, device=device, load_encoder=False)
+
+            b_stats = ckpt_b.get("action_stats", getattr(pred_cfg_b, "action_stats", None))
+            if getattr(pred_cfg_b, "standardize_actions", True) and b_stats is not None:
+                b_spd_in = (te_speeds.float() - b_stats["spd_mean"]) / b_stats["spd_std"]
+                b_yaw_in = (te_yaw_rates.float() - b_stats["yaw_mean"]) / b_stats["yaw_std"]
+            else:
+                b_spd_in, b_yaw_in = te_speeds.float(), te_yaw_rates.float()
+            act_b = torch.stack([b_spd_in, b_yaw_in], dim=-1).to(device) if getattr(pred_cfg_b, "use_action_cond", True) else None
+
+            tokens_b, wps_b, _, _, _ = run_batched_inference(model_b, te_past, acts=act_b, bsz=batch_size)
+            ade_b = compute_ade(wps_b, te_wps)
+            fde_b = compute_fde(wps_b, te_wps)
+
+            def paired_ade_diff(idx):
+                ade_a_samp = compute_ade(te_pred_wps[idx], te_wps[idx])
+                ade_b_samp = compute_ade(wps_b[idx], te_wps[idx])
+                return ade_a_samp - ade_b_samp
+
+            ci_diff = scene_bootstrap_ci(paired_ade_diff, test_scene_list, n_boot=n_boot)
+            is_significant = (ci_diff["low"] > 0 and ci_diff["high"] > 0) or (ci_diff["low"] < 0 and ci_diff["high"] < 0)
+
+            paired_report = {
+                "model_a_ade": round(ade_pred, 3),
+                "model_b_ade": round(ade_b, 3),
+                "diff_a_minus_b": round(ci_diff["value"], 3),
+                "diff_95ci_low": round(ci_diff["low"], 3),
+                "diff_95ci_high": round(ci_diff["high"], 3),
+                "statistically_significant": is_significant,
+            }
+            print(f"  Model A Top-1 ADE : {ade_pred:.3f} m")
+            print(f"  Model B Top-1 ADE : {ade_b:.3f} m")
+            print(f"  Difference (A - B): {ci_diff['value']:.3f} m  [95% CI: {ci_diff['low']:.3f}, {ci_diff['high']:.3f}]")
+            print(f"  Significant (p < 0.05): {'YES (difference strictly non-zero)' if is_significant else 'NO (CI includes 0)'}")
+
         print(f"{'='*78}\n")
 
         # Save Report JSON
@@ -341,19 +467,25 @@ def evaluate_test_set(
             "test_scenes": sorted(list(test_scenes)),
             "n_test_pairs": len(te_past),
             "non_overlapping": non_overlapping,
+            "action_mode": getattr(pred_cfg, "action_mode", "causal_past"),
+            "standardize_actions": getattr(pred_cfg, "standardize_actions", True),
             "latent_token_metrics": {
                 "predict_the_mean": {"mse": round(mse_mean, 6), "smooth_l1": round(l1_mean, 6), "r2": round(r2_mean, 4)},
                 "copy_the_past": {"mse": round(mse_copy, 6), "smooth_l1": round(l1_copy, 6), "r2": round(r2_copy, 4)},
                 "scalar_shrinkage": {"mse": round(mse_shrink, 6), "smooth_l1": round(l1_shrink, 6), "r2": round(r2_shrink, 4), "lambda": round(lambda_star, 4)},
-                "linear_ridge": {"mse": round(mse_ridge, 6), "r2": round(r2_ridge, 4)},
-                "token_predictor_v2": {"mse": round(mse_pred, 6), "smooth_l1": round(l1_pred, 6), "r2": round(r2_pred, 4)},
+                "linear_ridge_pooled": {"mse": round(mse_ridge, 6), "r2": round(r2_ridge, 4)},
+                "predictor_pooled": {"mse": round(mse_model_pooled, 6), "r2": round(r2_model_pooled, 4)},
+                "token_predictor_v2": {"mse": round(mse_pred, 6), "smooth_l1": round(l1_pred, 6), "r2": round(r2_pred, 4), "cos_sim": round(cos_sim_pred, 4), "r_delta": round(r_delta_pred, 2)},
             },
             "trajectory_metrics_meters": {
                 "static_car": {"ade": round(ade_zero, 3), "fde": round(fde_zero, 3)},
                 "mean_trajectory": {"ade": round(ade_mean, 3), "fde": round(fde_mean, 3)},
-                "constant_velocity": {"ade": round(ade_cv, 3), "fde": round(fde_cv, 3)},
-                "trajectory_decoder": {"ade": round(ade_pred, 3), "fde": round(fde_pred, 3)},
+                "constant_velocity_causal": {"ade": round(ade_cv_causal, 3), "fde": round(fde_cv_causal, 3)},
+                "constant_velocity_oracle": {"ade": round(ade_cv_oracle, 3) if ade_cv_oracle is not None else None, "fde": round(fde_cv_oracle, 3) if fde_cv_oracle is not None else None},
+                "trajectory_decoder_top1": {"ade": round(ade_pred, 3), "fde": round(fde_pred, 3)},
+                "trajectory_decoder_best_of_6": {"ade": round(ade_oracle, 3), "fde": round(fde_oracle, 3)},
             },
+            "action_shuffle_check": action_shuffle_metrics,
             "velocity_probe": {
                 "speed_mse": round(speed_mse, 4), "speed_pearson_r": round(speed_corr, 4),
                 "yaw_rate_mse": round(yaw_mse, 6), "yaw_rate_pearson_r": round(yaw_corr, 4),
@@ -366,6 +498,7 @@ def evaluate_test_set(
                 "n_scenes": ci_ade["n_scenes"],
                 "n_boot": n_boot,
             },
+            "paired_comparison": paired_report,
         }
         with open(report_path, "w") as f:
             json.dump(report, f, indent=2)
@@ -479,6 +612,8 @@ if __name__ == "__main__":
     parser.add_argument("--version", type=str, default=None, help="nuScenes version (e.g. v1.0-mini, v1.0-trainval)")
     parser.add_argument("--cache_path", type=str, default=None, help="Path to latent cache (.pt)")
     parser.add_argument("--ckpt_path", type=str, default=None, help="Path to model checkpoint (.pt)")
+    parser.add_argument("--compare_ckpt", type=str, default=None, help="Path to second checkpoint for paired difference hypothesis testing")
+    parser.add_argument("--batch_size", type=int, default=64, help="Inference batch size (default: 64)")
     parser.add_argument("--non_overlapping", action="store_true", help="Evaluate strictly on non-overlapping test temporal windows")
     parser.add_argument("--n_boot", type=int, default=1000, help="Scene-level bootstrap resamples for 95%% CIs (default: 1000)")
     args = parser.parse_args()
@@ -488,6 +623,8 @@ if __name__ == "__main__":
         version=args.version,
         cache_path=args.cache_path,
         ckpt_path=args.ckpt_path,
+        compare_ckpt=args.compare_ckpt,
         non_overlapping=args.non_overlapping,
         n_boot=args.n_boot,
+        batch_size=args.batch_size,
     )
