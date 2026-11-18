@@ -178,7 +178,7 @@ def extract_scene_clips_and_trajectories(
 
             # Causal past motion: transition from anchor_idx - 1 to anchor_idx
             prev_kf = kfs[anchor_idx - 1]
-            dt_past = max((anchor_kf["timestamp"] - prev_kf["timestamp"]) / 1e6, 1e-3)
+            dt_past = max(anchor_kf["timestamp"] - prev_kf["timestamp"], 1e-3)
             past_glob_diff = anchor_kf["translation"] - prev_kf["translation"]
             past_ego_diff = q_anchor_inv.rotate(past_glob_diff)
             past_v_x = past_ego_diff[0] / dt_past  # forward velocity (m/s)
@@ -189,7 +189,7 @@ def extract_scene_clips_and_trajectories(
 
             # Future motion: transition from anchor_idx to anchor_idx + 1 (for Oracle CV benchmark)
             fut_kf_1 = kfs[anchor_idx + 1]
-            dt_fut = max((fut_kf_1["timestamp"] - anchor_kf["timestamp"]) / 1e6, 1e-3)
+            dt_fut = max(fut_kf_1["timestamp"] - anchor_kf["timestamp"], 1e-3)
             fut_v_x = waypoints[0][0] / dt_fut
             q_fut_rel = q_anchor_inv * fut_kf_1["rotation"]
             fut_yaw_rel = q_fut_rel.yaw_pitch_roll[0]

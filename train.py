@@ -711,6 +711,8 @@ def train_token_world_model_v2(cfg: Config, resume_from: str | None = None):
     # Resume handling (restoring model, optimizer, scheduler, and starting epoch)
     start_epoch = 1
     best_val_metric = float("inf") if cfg.select_metric in ["val_ade", "val_loss"] else -float("inf")
+    best_val_ade = float("inf")
+    best_val_r2 = -float("inf")
     if resume_from and os.path.exists(resume_from):
         print(f"\n[Resume] Loading checkpoint from: {resume_from}")
         ckpt = torch.load(resume_from, map_location=device, weights_only=False)
@@ -951,6 +953,10 @@ def train_token_world_model_v2(cfg: Config, resume_from: str | None = None):
             is_best = val_ade < best_val_metric
             if is_best: best_val_metric = val_ade
 
+        if is_best:
+            best_val_ade = val_ade
+            best_val_r2 = val_token_r2
+
         tag = f"_{cfg.run_tag}" if cfg.run_tag else ""
         best_ckpt_path = os.path.join(cfg.save_dir, f"best_model_{cfg.predictor_type}{tag}.pt")
         last_ckpt_path = os.path.join(cfg.save_dir, f"last_model_{cfg.predictor_type}{tag}.pt")
@@ -1033,9 +1039,10 @@ def train_token_world_model_v2(cfg: Config, resume_from: str | None = None):
     total_time = time.time() - t_start
     print(f"\n{'='*78}")
     print(f"  Training Complete in {total_time:.1f}s!")
+    print(f"  Best Unseen Validation Metric ({cfg.select_metric}): {best_val_metric:.4f}")
     print(f"  Best Unseen Validation ADE  : {best_val_ade:.2f} m (vs CV {b_cv_ade:.2f} m)")
     print(f"  Best Unseen Validation R²   : {best_val_r2:.4f} (vs Copy {b_copy_r2:.4f})")
-    print(f"  Saved Best Checkpoint       : {cfg.save_dir}/best_model.pt")
+    print(f"  Saved Best Checkpoint       : {best_ckpt_path}")
     print(f"{'='*78}\n")
 
     writer.close()
