@@ -122,8 +122,14 @@ def evaluate_test_set(
     print(f"  Cache Provenance: Model={cache.get('model_id')} | dt={dt:.4f}s | Step={lookahead_s:.2f}s lookahead | Mode={'Token V2' if is_token_v2 else 'Single Vector'}")
 
     # 2. Resolve log-disjoint splits
-    splits_cached = os.path.join(os.path.dirname(cache_path), "splits_trainval_255.json")
-    if "255" in os.path.basename(cache_path) and os.path.exists(splits_cached):
+    n_unique_scenes = len(set(scene_names))
+    splits_cached = os.path.join(os.path.dirname(cache_path), f"splits_trainval_{n_unique_scenes}.json")
+    if not os.path.exists(splits_cached):
+        splits_255 = os.path.join(os.path.dirname(cache_path), "splits_trainval_255.json")
+        if n_unique_scenes == 255 and os.path.exists(splits_255):
+            splits_cached = splits_255
+
+    if os.path.exists(splits_cached):
         with open(splits_cached) as f:
             split_info = json.load(f)
         print(f"  [Splits Resolver] Loaded pre-computed log-disjoint splits from: {splits_cached}")

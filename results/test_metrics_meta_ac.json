@@ -1,0 +1,193 @@
+{
+  "model_type": "token_v2",
+  "git_hash": "UNKNOWN_GIT_HASH",
+  "checkpoint_sha256": "5d63a7094db570b3bcc99c62c5b688fd826e76058118827a9430d18895b24691",
+  "epoch": 26,
+  "horizon_seconds": 1.5,
+  "test_scenes": [
+    "scene-0003",
+    "scene-0012",
+    "scene-0013",
+    "scene-0014",
+    "scene-0015",
+    "scene-0016",
+    "scene-0017",
+    "scene-0018",
+    "scene-0035",
+    "scene-0036",
+    "scene-0038",
+    "scene-0039",
+    "scene-0092",
+    "scene-0093",
+    "scene-0094",
+    "scene-0095",
+    "scene-0096",
+    "scene-0097",
+    "scene-0098",
+    "scene-0099",
+    "scene-0100",
+    "scene-0101",
+    "scene-0102",
+    "scene-0103",
+    "scene-0104",
+    "scene-0105",
+    "scene-0106",
+    "scene-0107",
+    "scene-0108",
+    "scene-0109",
+    "scene-0110",
+    "scene-0221",
+    "scene-0268",
+    "scene-0269",
+    "scene-0270",
+    "scene-0271",
+    "scene-0272",
+    "scene-0273",
+    "scene-0274",
+    "scene-0275",
+    "scene-0276",
+    "scene-0277",
+    "scene-0278",
+    "scene-0329",
+    "scene-0330",
+    "scene-0331",
+    "scene-0332",
+    "scene-0344",
+    "scene-0345",
+    "scene-0346",
+    "scene-0552",
+    "scene-0553",
+    "scene-0554",
+    "scene-0555",
+    "scene-0556",
+    "scene-0557",
+    "scene-0558",
+    "scene-0559",
+    "scene-0560",
+    "scene-0561",
+    "scene-0562",
+    "scene-0563",
+    "scene-0564",
+    "scene-0565",
+    "scene-0625",
+    "scene-0626",
+    "scene-0627",
+    "scene-0629",
+    "scene-0630",
+    "scene-0632",
+    "scene-0633",
+    "scene-0634",
+    "scene-0635",
+    "scene-0636",
+    "scene-0637",
+    "scene-0638"
+  ],
+  "n_test_pairs": 2270,
+  "non_overlapping": false,
+  "action_mode": "causal_past",
+  "standardize_actions": true,
+  "latent_token_metrics": {
+    "predict_the_mean": {
+      "mse": 0.12232,
+      "smooth_l1": 0.057357,
+      "r2": 0.0
+    },
+    "copy_the_past": {
+      "mse": 0.078089,
+      "smooth_l1": 0.036857,
+      "r2": 0.3616
+    },
+    "scalar_shrinkage": {
+      "mse": 0.065643,
+      "smooth_l1": 0.031415,
+      "r2": 0.4633,
+      "lambda": 0.6844
+    },
+    "linear_ridge_pooled": {
+      "mse": 0.012186,
+      "r2": 0.7291
+    },
+    "predictor_pooled": {
+      "mse": 0.072108,
+      "r2": -0.6027
+    },
+    "token_predictor_v2": {
+      "mse": 0.189916,
+      "smooth_l1": 0.075922,
+      "r2": -0.5526,
+      "cos_sim": 0.9097,
+      "r_delta": 1.32
+    }
+  },
+  "trajectory_metrics_meters": {
+    "static_car": {
+      "ade": 5.066,
+      "fde": 7.608
+    },
+    "mean_trajectory": {
+      "ade": 2.872,
+      "fde": 4.325
+    },
+    "constant_velocity_causal": {
+      "ade": 0.47,
+      "fde": 0.791
+    },
+    "constant_velocity_oracle": {
+      "ade": 0.271,
+      "fde": 0.477
+    },
+    "trajectory_decoder_top1": {
+      "ade": 1.193,
+      "fde": 1.857
+    },
+    "trajectory_decoder_best_of_6": {
+      "ade": 0.41,
+      "fde": 0.637
+    }
+  },
+  "action_shuffle_check": {
+    "ade_shuffled": 2.113,
+    "fde_shuffled": 3.184,
+    "token_r2_shuffled": -0.6739,
+    "cos_sim_shuffled": 0.9015,
+    "ade_degradation": 0.919
+  },
+  "velocity_probe": {
+    "speed_mse": 1.3928,
+    "speed_pearson_r": 0.9354,
+    "yaw_rate_mse": 0.001782,
+    "yaw_rate_pearson_r": 0.8842
+  },
+  "confidence_intervals_95": {
+    "ade_meters": {
+      "value": 1.193,
+      "low": 1.045,
+      "high": 1.353
+    },
+    "fde_meters": {
+      "value": 1.857,
+      "low": 1.624,
+      "high": 2.098
+    },
+    "speed_pearson_r": {
+      "value": 0.9354,
+      "low": 0.9145,
+      "high": 0.95
+    },
+    "yaw_rate_pearson_r": {
+      "value": 0.8842,
+      "low": 0.8448,
+      "high": 0.9175
+    },
+    "n_scenes": 76,
+    "n_boot": 1000
+  },
+  "paired_comparison": {
+    "model_a_ade": 1.193,
+    "model_b_ade": 1.201,
+    "diff_a_minus_b": -0.007,
+    "diff_95ci_low": -0.082,
+    "diff_95ci_high": 0.072,
+    "statistically_significant": false
+  }
+}
