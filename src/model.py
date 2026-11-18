@@ -665,7 +665,7 @@ class MetaPredictorAC(nn.Module):
             predictor_embed_dim=hidden_dim,
             depth=depth,
             num_heads=num_heads,
-            action_embed_dim=action_embed_dim,
+            action_embed_dim=2,  # Driving physical motion [v_x, omega_z]
             use_rope=use_rope,
             is_frame_causal=frame_causal,
         )

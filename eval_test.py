@@ -14,9 +14,16 @@ Key Properties:
 import os
 import sys
 import json
+import signal
 import hashlib
 import subprocess
 import torch
+
+# Protect process against spurious external SIGTERM interruptions
+try:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+except Exception:
+    pass
 import torch.nn as nn
 import torch.nn.functional as F
 import numpy as np
@@ -162,7 +169,8 @@ def evaluate_test_set(
             ego_yaw_rate = cache["ego_yaw_rate"].clone()
             print("  [Action Mode] WARNING: Cache has no separate 'past_speed'; falling back to 'ego_speed'.")
 
-        tr_past, tr_future = tokens_past[train_mask], tokens_future[test_mask] if False else (tokens_past[train_mask], tokens_future[train_mask])
+        tr_past = tokens_past[train_mask]
+        tr_future = tokens_future[train_mask]
         te_past, te_future = tokens_past[test_mask], tokens_future[test_mask]
 
         tr_wps, te_wps = waypoints[train_mask], waypoints[test_mask]

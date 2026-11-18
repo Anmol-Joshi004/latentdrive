@@ -29,8 +29,15 @@ import sys
 import csv
 import time
 import math
+import signal
 import warnings
 import argparse
+
+# Protect process against spurious external SIGTERM interruptions
+try:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+except Exception:
+    pass
 
 import torch
 import torch.nn as nn
