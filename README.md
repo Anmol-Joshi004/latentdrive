@@ -103,19 +103,41 @@ To prove that predicted dynamics are strictly steered by ego-actions and do not 
 
 ---
 
-## Interactive Inspection Cockpit (`app.py`)
+## Planning Cockpit (`app.py`)
 
-A standalone web application for model inspection:
-* **Camera Scrubber**: Browse front-camera video frames with nuScenes metadata and log-disjoint split indicators.
-* **Synchronized Telemetry**: Measures device-synchronized predictor latency using `torch.cuda.synchronize()` / `torch.mps.synchronize()`.
-* **2D PCA Manifold Projection**: Tracks predicted vs ground-truth latent trajectories in representation space.
-* **Security & Offline Hardening**: Binds strictly to `127.0.0.1`, validates against path traversal attacks, and includes system font fallbacks.
+A web dashboard that replays nuScenes scenes through the trained world model and shows what it *plans*:
+* **Camera overlay**: All $K = 6$ decoded trajectories projected onto the CAM_FRONT image using the nuScenes calibration (opacity = mode confidence).
+* **Bird's-eye view**: Past path, ground-truth future, every mode, the selected plan, the constant-velocity prior, and the path a Pure Pursuit + PID controller drives when tracking the plan.
+* **Hindsight check**: The plan made $1.5\text{ s}$ earlier, re-expressed in the current ego frame; its endpoint should land on the current pose.
+* **Telemetry**: Mode confidence bars, speed / heading profiles, steer / throttle / brake commands, top-1 vs best-of-6 vs CV ADE, and device-synchronized planner latency.
+* **Receding-horizon replay**: Re-plans at every keyframe ($2\text{ Hz}$) as the scene plays. Deep links: `/?scene=scene-0916&step=10`.
 
-Launch the interface:
 ```bash
-python app.py --port 8050
+python app.py --checkpoint results/checkpoints/best_model_custom_ac_v3_residual_anchor.pt \
+              --cache data/tokens_144_cache_mini.pt --port 8050
 ```
-Then navigate to `http://127.0.0.1:8050`.
+Tokens come from the cache, so latency covers predictor + decoder. Without a checkpoint the cockpit runs the constant-velocity prior only. Binds to `127.0.0.1` and rejects path traversal.
+
+## Closed-Loop CARLA Bridge (`carla_demo.py`)
+
+The decoder already outputs metric waypoints, so no steering / throttle head is needed: a trajectory controller closes the loop.
+
+```
+CARLA camera + ego state → V-JEPA 2 → token predictor → decoder (6 modes × 3 waypoints)
+  → top-1 plan frozen in world coordinates → Pure Pursuit + PID (20 Hz) → VehicleControl
+```
+
+* **Training-consistent inputs**: 8-frame clips at $2\text{ Hz}$, $384 \times 384$, ImageNet normalization, and causal $[v_x, \omega_z]$ computed exactly as in `scripts/extract_tokens_255.py`.
+* **Receding horizon**: Re-plans every $0.5\text{ s}$; between re-plans the frozen path is re-expressed in the current vehicle frame each tick.
+* **Frames**: Waypoints are absolute positions in the anchor ego frame (rear axle, $y$ left). CARLA is left-handed ($y$ right, steer $+$ right); conversions live in `src/control.py` and `carla_demo.py`.
+* **Outputs**: CARLA debug lines for all modes, an OpenCV HUD (`--record out.mp4`), collision / lane-invasion counts, and a plan-vs-actual ADE / FDE summary written to `results/carla_plans.json`.
+
+```bash
+./CarlaUE4.sh -RenderOffScreen &
+pip install carla==0.9.15 opencv-python      # match your server version
+python carla_demo.py --checkpoint results/checkpoints/best_model.pt --town Town10HD_Opt --seconds 60 --spectator
+```
+The world runs synchronously, so encoder latency pauses the simulation rather than degrading control. CARLA renders are out of distribution for a nuScenes-trained model.
 
 ---
 
@@ -135,6 +157,8 @@ latentdrive/
 ├── src/
 │   ├── common.py                       # Device helpers, seed control, and logging
 │   ├── config.py                       # Architectural configuration parameters
+│   ├── control.py                      # Plan → Pure Pursuit + PID tracking, kinematic bicycle
+│   ├── demo_engine.py                  # Planner wrapper, nuScenes replay, camera projection
 │   ├── dataset.py                      # NuScenes causal token dataset loader
 │   ├── metrics.py                      # Bootstrap ADE/FDE, velocity Pearson r, and MSE
 │   ├── model.py                        # VJEPAEncoder, Token Predictors, and Decoders
@@ -142,6 +166,9 @@ latentdrive/
 │   └── splits.py                       # Log-disjoint partition generator
 ├── train.py                            # Token predictor training script
 ├── eval_test.py                        # Authoritative held-out test suite with bootstrap CIs
+├── app.py                              # Planning cockpit (nuScenes replay dashboard)
+├── carla_demo.py                       # Closed-loop CARLA bridge
+├── tests/                              # Unit tests (audit hardening, control, CARLA bridge)
 ├── run_full8_pipeline.sh               # End-to-end cluster extraction & benchmark pipeline
 ├── requirements.txt                    # Pinned package dependencies
 └── README.md

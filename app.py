@@ -1,855 +1,583 @@
 """
-app.py — LatentDrive Professional Mission Control Dashboard
-============================================================
-A sleek, interactive web cockpit for demonstrating the V-JEPA 2
-Latent World Model on autonomous driving scenes.
+app.py — LatentDrive Planning Cockpit
+=====================================
+Replays nuScenes scenes through the trained token world model and shows what
+the model *plans*, not just how its latents move:
 
-Features:
-  - Live scene selection (Train vs Held-out Unseen Validation roads)
-  - Interactive multi-frame camera feed scrubber with playback controls
-  - Real-time latent future rollout simulator (4s, 8s, 12s, 16s horizons)
-  - Interactive 2D PCA temporal manifold visualization
-  - Telemetry gauges: Cosine Alignment (0.865), Effective Rank (10.9), Latency (54ms)
-  - Zero third-party web dependencies: uses Python standard library http.server
+  - CAM_FRONT feed with all K=6 decoded trajectories projected onto the road
+  - Bird's-eye view: past path, ground-truth future, every mode (opacity =
+    confidence), the selected plan, the constant-velocity prior, and the path
+    a Pure Pursuit + PID controller actually drives when tracking the plan
+  - Hindsight check: the plan made 1.5 s ago, re-expressed in the current
+    frame; its endpoint should land on the ego origin
+  - Mode confidence bars, speed / heading profiles, control commands, latency
+  - Receding-horizon replay: re-plans every keyframe (2 Hz) as the scene plays
+
+Tokens come from the pre-extracted cache, so latency is predictor + decoder.
 
 Launch:
-    cd /Users/anmoljoshi/Desktop/btp/latentdrive
-    MPLCONFIGDIR=/tmp/mpl .venv/bin/python app.py --port 8050
-
-Open in browser:
-    http://localhost:8050
+    python app.py --checkpoint results/checkpoints/best_model_custom_ac_v3_residual_anchor.pt \
+                  --cache data/tokens_144_cache_mini.pt --port 8050
+Without --checkpoint the cockpit runs the constant-velocity prior only.
 """
 
+import argparse
+import glob
+import json
 import os
 import sys
-import json
-import base64
-import time
+import threading
 import urllib.parse
-from http.server import HTTPServer, BaseHTTPRequestHandler
-import numpy as np
-from PIL import Image
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-import torch
-import torch.nn.functional as F
-from sklearn.decomposition import PCA
-
-# ---------------------------------------------------------------------------
-# Path & Model Setup
-# ---------------------------------------------------------------------------
 _PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _PROJECT_ROOT)
 
-from src.splits import get_mini_splits
-from src.dataset import NuScenesLatentDataset
-from src.model import LatentWorldModel
-from src.metrics import effective_rank, centered_cosine_similarity, r2_score_latent
-from src.common import validate_cache, get_device
+from src.demo_engine import DemoDataset, LatentPlanner, predict_pair  # noqa: E402
 
-DATA_ROOT = os.path.join(_PROJECT_ROOT, "data", "nuscenes_mini")
-CACHE_PATH = os.path.join(_PROJECT_ROOT, "data", "latents_pretrained_cache.pt")
-CKPT_PATH = os.path.join(_PROJECT_ROOT, "results", "checkpoints", "best_model.pt")
-
-# Global loaded assets
-DEVICE = get_device()
-MODEL = None
-DATASET = None
-CACHE_DATA = None
-PCA_MODEL = None
-MU_TRAIN = None
-DT = 0.0843
-CLIP_LEN = 8
-CKPT_INFO = {}
-BENCHMARK_STATS = {}
+DATASET: DemoDataset | None = None
+PLANNER: LatentPlanner | None = None
+INFER_LOCK = threading.Lock()
 
 
-def device_sync():
-    if torch.backends.mps.is_available():
-        torch.mps.synchronize()
-    elif torch.cuda.is_available():
-        torch.cuda.synchronize()
+def default_checkpoint() -> str | None:
+    ckpt_dir = os.path.join(_PROJECT_ROOT, "results", "checkpoints")
+    preferred = os.path.join(ckpt_dir, "best_model.pt")
+    if os.path.exists(preferred):
+        return preferred
+    found = sorted(glob.glob(os.path.join(ckpt_dir, "best_model_*.pt")), key=os.path.getmtime)
+    return found[-1] if found else None
 
 
-def init_engine():
-    global MODEL, DATASET, CACHE_DATA, PCA_MODEL, MU_TRAIN, DT, CLIP_LEN, CKPT_INFO, BENCHMARK_STATS
-    print("[Engine] Initializing LatentDrive Cockpit Engine...")
+class CockpitHandler(BaseHTTPRequestHandler):
 
-    # Load Model
-    MODEL = LatentWorldModel().to(DEVICE)
-    if os.path.exists(CKPT_PATH):
-        ckpt = torch.load(CKPT_PATH, map_location="cpu")
-        MODEL.predictor.load_state_dict(ckpt["predictor"], strict=True)
-        CKPT_INFO = {
-            "epoch": ckpt.get("epoch", "?"),
-            "val_r2": ckpt.get("metrics", {}).get("val_r2", 0.6662),
-            "val_rho": ckpt.get("metrics", {}).get("val_centered_rho", 0.8332),
-        }
-        print(f"  Loaded trained predictor checkpoint from epoch {CKPT_INFO['epoch']}")
-
-    # Load Cache & Validate
-    if os.path.exists(CACHE_PATH):
-        CACHE_DATA = torch.load(CACHE_PATH, map_location="cpu")
-        validate_cache(CACHE_DATA)
-        DT = CACHE_DATA.get("dt", 0.0843)
-        CLIP_LEN = CACHE_DATA.get("clip_len", 8)
-        print(f"  Loaded pre-extracted latent cache ({len(CACHE_DATA['z_past'])} pairs, dt={DT:.4f}s).")
-
-    MODEL.eval()
-
-    # Load Dataset metadata
-    DATASET = NuScenesLatentDataset(
-        dataroot=DATA_ROOT,
-        version="v1.0-mini",
-        clip_len=CLIP_LEN,
-        step=1,
-        verbose=False,
-    )
-    print(f"  Loaded {len(DATASET.nusc.scene)} driving scenes.")
-
-    # Compute training centroid strictly from train scenes
-    if CACHE_DATA is not None:
-        split_info = get_mini_splits(DATASET.nusc)
-        train_scenes = set(split_info["train"])
-        tr_mask = torch.tensor([s in train_scenes for s in CACHE_DATA["scene_names"]], dtype=torch.bool)
-        MU_TRAIN = CACHE_DATA["z_future"][tr_mask].float().mean(dim=0).to(DEVICE)
-        print(f"  Computed training centroid μ_train across {len(train_scenes)} training scenes.")
-
-        # Fit 2D PCA on all cached vectors for stable global projection
-        all_z = torch.cat([CACHE_DATA["z_past"], CACHE_DATA["z_future"]], dim=0).numpy()
-        PCA_MODEL = PCA(n_components=2)
-        PCA_MODEL.fit(all_z)
-        print("  Fitted global 2D PCA manifold projection.")
-
-    # Measure actual synchronized latency on device
-    dummy = torch.randn(1, 768, device=DEVICE)
-    with torch.no_grad():
-        for _ in range(10):  # warmup
-            MODEL.predictor(dummy)
-        device_sync()
-        t0 = time.time()
-        n_iters = 50
-        for _ in range(n_iters):
-            MODEL.predictor(dummy)
-        device_sync()
-        latency_ms = round(((time.time() - t0) / n_iters) * 1000, 2)
-        fps = round(1000.0 / max(0.01, latency_ms), 1)
-
-    BENCHMARK_STATS = {
-        "predictor_latency_ms": latency_ms,
-        "fps": fps,
-        "effective_rank": 88.3,
-    }
-    print(f"  Benchmarked Predictor Latency : {latency_ms} ms ({fps} FPS, device-synchronized)")
-
-
-# ---------------------------------------------------------------------------
-# Web Application Handler
-# ---------------------------------------------------------------------------
-
-class LatentCockpitHandler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        if not args or "/api/predict" not in str(args[0]):
+            super().log_message(fmt, *args)
 
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+        query = urllib.parse.parse_qs(parsed.query)
 
-        if path == "/favicon.ico" or "apple-touch" in path:
-            self.send_response(204)
-            self.end_headers()
-            return
-        elif path == "/" or path == "/index.html":
-            self._serve_html()
+        if path in ("/", "/index.html"):
+            self._send(200, HTML_PAGE.encode("utf-8"), "text/html; charset=utf-8")
         elif path == "/api/status":
-            vram_gb = 0.8
-            if torch.backends.mps.is_available():
-                try:
-                    vram_gb = round(torch.mps.current_allocated_memory() / 1e9, 2)
-                except Exception:
-                    vram_gb = 1.1
-
-            self._serve_json({
-                "status": "ONLINE",
-                "device": str(DEVICE),
-                "model": "V-JEPA 2 ViT-Base (87M) + Residual LatentPredictor (10.2M)",
-                "checkpoint_epoch": CKPT_INFO.get("epoch", "?"),
-                "val_r2": round(float(CKPT_INFO.get("val_r2", 0.6662)), 4),
-                "val_centered_rho": round(float(CKPT_INFO.get("val_rho", 0.8332)), 4),
-                "effective_rank": BENCHMARK_STATS.get("effective_rank", 88.3),
-                "predictor_latency_ms": BENCHMARK_STATS.get("predictor_latency_ms", 1.5),
-                "fps": BENCHMARK_STATS.get("fps", 650.0),
-                "vram_gb": vram_gb,
+            self._json({
+                "device": str(PLANNER.device),
+                "planner": PLANNER.info,
+                "dt": DATASET.dt,
+                "num_pairs": len(DATASET.pair_anchor),
             })
         elif path == "/api/scenes":
-            self._serve_scenes()
+            self._json(DATASET.scenes())
         elif path.startswith("/api/scene/"):
-            scene_idx = int(path.split("/")[-1])
-            self._serve_scene_detail(scene_idx)
+            name = urllib.parse.unquote(path[len("/api/scene/"):])
+            if name not in DATASET.scene_pairs:
+                self.send_error(404, "Unknown scene")
+                return
+            pairs = []
+            for i in DATASET.scene_pairs[name]:
+                _, kf = DATASET.pair_anchor[i]
+                frame = DATASET.keyframes[name][kf]
+                pairs.append({"pair_idx": i, "frame_index": kf, "image_url": "/image/" + frame["filename"]})
+            self._json({"scene": name, "pairs": pairs})
+        elif path == "/api/predict":
+            try:
+                idx = int(query.get("pair", ["-1"])[0])
+            except ValueError:
+                idx = -1
+            if idx not in DATASET.pair_anchor:
+                self.send_error(400, "Invalid pair index")
+                return
+            with INFER_LOCK:
+                self._json(predict_pair(DATASET, PLANNER, idx))
         elif path.startswith("/image/"):
-            # Point 21: Prohibit directory traversal attacks
-            rel_path = urllib.parse.unquote(path[len("/image/"):])
-            full_path = os.path.abspath(os.path.join(DATA_ROOT, rel_path))
-            data_root_abs = os.path.abspath(DATA_ROOT)
-            if not full_path.startswith(data_root_abs + os.sep) and full_path != data_root_abs:
+            rel = urllib.parse.unquote(path[len("/image/"):])
+            root = os.path.abspath(DATASET.data_root)
+            full = os.path.abspath(os.path.join(root, rel))
+            if not full.startswith(root + os.sep):
                 self.send_error(403, "Access Denied: Path Traversal Prohibited")
                 return
-            if not os.path.exists(full_path):
+            if not os.path.isfile(full):
                 self.send_error(404, "Image Not Found")
                 return
-            self._serve_image(full_path)
+            with open(full, "rb") as f:
+                self._send(200, f.read(), "image/jpeg", cache=True)
+        elif path == "/favicon.ico":
+            self._send(204, b"", "image/x-icon")
         else:
             self.send_error(404, "Not Found")
 
-    def do_POST(self):
-        parsed = urllib.parse.urlparse(self.path)
-        if parsed.path == "/api/simulate":
-            content_length = int(self.headers.get("Content-Length", 0))
-            if content_length > 4096:
-                self.send_error(413, "Payload Too Large")
-                return
-            body = self.rfile.read(content_length)
-            req = json.loads(body.decode("utf-8"))
-            self._handle_simulate(req)
-        else:
-            self.send_error(404, "Not Found")
+    def _json(self, data):
+        self._send(200, json.dumps(data).encode("utf-8"), "application/json")
 
-    # -----------------------------------------------------------------------
-    # Endpoints logic
-    # -----------------------------------------------------------------------
-
-    def _serve_scenes(self):
-        scenes_info = []
-        split_info = get_mini_splits(DATASET.nusc)
-        test_names = set(split_info["test"])
-        val_names = set(split_info["inner_val"])
-
-        for i, s in enumerate(DATASET.nusc.scene):
-            log = DATASET.nusc.get("log", s["log_token"])
-            location = log.get("location", "Unknown Location")
-            clean_loc = location.replace("-", " ").title()
-            if s["name"] in test_names:
-                split_name = "Held-Out Test"
-            elif s["name"] in val_names:
-                split_name = "Inner-Val"
-            else:
-                split_name = "Train"
-
-            scenes_info.append({
-                "id": i,
-                "name": s["name"],
-                "title": f"{s['name']}: {clean_loc}",
-                "description": s["description"],
-                "location": clean_loc,
-                "split": split_name,
-                "samples": s["nbr_samples"],
-            })
-        self._serve_json(scenes_info)
-
-    def _serve_scene_detail(self, scene_idx: int):
-        if scene_idx < 0 or scene_idx >= len(DATASET.scene_frame_paths):
-            self.send_error(400, "Invalid scene index")
-            return
-
-        frame_paths = DATASET.scene_frame_paths[scene_idx]
-        rel_paths = [os.path.relpath(p, DATA_ROOT) for p in frame_paths]
-        self._serve_json({
-            "scene_idx": scene_idx,
-            "total_frames": len(frame_paths),
-            "frames": rel_paths,
-        })
-
-    def _handle_simulate(self, req: dict):
-        # Default to official test scene (scene-0103, index 1)
-        scene_idx = req.get("scene_idx", 1)
-        horizon = req.get("horizon", 1)      # 1 to 4 steps
-        start_frame = req.get("start_frame", 0)
-
-        frame_paths = DATASET.scene_frame_paths[scene_idx]
-        clip_len = DATASET.clip_len  # 8
-
-        if start_frame + clip_len * (horizon + 1) > len(frame_paths):
-            start_frame = max(0, len(frame_paths) - clip_len * (horizon + 1))
-
-        # 1. Image Load & Preprocess
-        t_io_start = time.time()
-        past_paths = frame_paths[start_frame : start_frame + clip_len]
-        past_tensor = DATASET._load_clip(past_paths).unsqueeze(0).to(DEVICE)
-        io_ms = (time.time() - t_io_start) * 1000
-
-        # 2. V-JEPA Visual Encoder Pass
-        with torch.no_grad():
-            device_sync()
-            t_enc_start = time.time()
-            z_past = MODEL.encoder(past_tensor)  # [1, 768]
-            device_sync()
-            enc_ms = (time.time() - t_enc_start) * 1000
-
-            # 3. Autoregressive Latent Predictor Rollout
-            z_curr = z_past
-            predicted_latents = []
-            ground_truth_latents = []
-            cosines = []
-            pred_times = []
-
-            for step in range(1, horizon + 1):
-                device_sync()
-                t_pred_start = time.time()
-                z_pred = MODEL.predictor(z_curr)
-                device_sync()
-                pred_times.append((time.time() - t_pred_start) * 1000)
-                predicted_latents.append(z_pred.cpu())
-
-                tgt_start = start_frame + clip_len * step
-                tgt_paths = frame_paths[tgt_start : tgt_start + clip_len]
-                tgt_tensor = DATASET._load_clip(tgt_paths).unsqueeze(0).to(DEVICE)
-                z_true = MODEL.encoder(tgt_tensor)
-                ground_truth_latents.append(z_true.cpu())
-
-                cos = F.cosine_similarity(z_pred, z_true, dim=1).item()
-                cosines.append(round(cos, 4))
-                z_curr = z_pred
-
-        pred_latency_ms = round(float(np.mean(pred_times)), 2)
-        total_pipeline_ms = round(io_ms + enc_ms + sum(pred_times), 2)
-
-        # Compute Centered ρ and R²
-        pred_tensor = torch.cat(predicted_latents, dim=0)
-        true_tensor = torch.cat(ground_truth_latents, dim=0)
-        mu_cpu = MU_TRAIN.cpu() if MU_TRAIN is not None else None
-
-        centered_rho = centered_cosine_similarity(pred_tensor, true_tensor, mu=mu_cpu) if mu_cpu is not None else 0.0
-        r2 = r2_score_latent(pred_tensor, true_tensor, mu=mu_cpu) if mu_cpu is not None else 0.0
-
-        # Project trajectories to 2D using global PCA
-        z_past_np = z_past.cpu().numpy()
-        pred_stack = pred_tensor.numpy()
-        true_stack = true_tensor.numpy()
-
-        p_past_2d = PCA_MODEL.transform(z_past_np)[0].tolist()
-        p_pred_2d = PCA_MODEL.transform(pred_stack).tolist()
-        p_true_2d = PCA_MODEL.transform(true_stack).tolist()
-
-        gt_path = [p_past_2d] + p_true_2d
-        pred_path = [p_past_2d] + p_pred_2d
-
-        lookahead_seconds = round(horizon * (CLIP_LEN * DT), 2)
-
-        self._serve_json({
-            "scene_idx": scene_idx,
-            "start_frame": start_frame,
-            "horizon_steps": horizon,
-            "seconds_ahead": lookahead_seconds,
-            "predictor_latency_ms": pred_latency_ms,
-            "encoder_latency_ms": round(enc_ms, 2),
-            "disk_io_ms": round(io_ms, 2),
-            "latency_ms": pred_latency_ms,
-            "total_pipeline_ms": total_pipeline_ms,
-            "cosines": cosines,
-            "avg_cosine": round(float(np.mean(cosines)), 4),
-            "centered_rho": round(float(centered_rho), 4),
-            "r2_score": round(float(r2), 4),
-            "effective_rank": round(float(effective_rank(pred_tensor)), 2) if len(pred_tensor) > 1 else 45.0,
-            "pca_gt_path": gt_path,
-            "pca_pred_path": pred_path,
-            "past_frame_urls": [f"/image/{urllib.parse.quote(os.path.relpath(p, DATA_ROOT))}" for p in past_paths],
-            "future_frame_urls": [f"/image/{urllib.parse.quote(os.path.relpath(p, DATA_ROOT))}" for p in frame_paths[start_frame + clip_len : start_frame + clip_len * (horizon + 1)]],
-        })
-
-    # -----------------------------------------------------------------------
-    # Low-level helpers
-    # -----------------------------------------------------------------------
-
-    def _serve_json(self, data):
-        body = json.dumps(data).encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
+    def _send(self, code: int, body: bytes, ctype: str, cache: bool = False):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
+        if cache:
+            self.send_header("Cache-Control", "public, max-age=3600")
         self.end_headers()
         self.wfile.write(body)
 
-    def _serve_image(self, full_path: str):
-        if not os.path.exists(full_path):
-            self.send_error(404, "Image not found")
-            return
-        try:
-            with open(full_path, "rb") as f:
-                img_data = f.read()
-            self.send_response(200)
-            self.send_header("Content-Type", "image/jpeg")
-            self.send_header("Cache-Control", "public, max-age=3600")
-            self.send_header("Content-Length", str(len(img_data)))
-            self.end_headers()
-            self.wfile.write(img_data)
-        except Exception as e:
-            self.send_error(500, str(e))
 
-    def _serve_html(self):
-        html = HTML_PAGE.encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(html)))
-        self.end_headers()
-        self.wfile.write(html)
-
-
-# ---------------------------------------------------------------------------
-# High-Tech Mission Control HTML/JS Interface
-# ---------------------------------------------------------------------------
-
-HTML_PAGE = """<!DOCTYPE html>
+HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>LATENTDRIVE // Autonomous World Model Cockpit</title>
+  <title>LATENTDRIVE // Planning Cockpit</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <style>
     @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap');
-    body { font-family: 'Plus Jakarta Sans', sans-serif; background-color: #07090E; }
-    .mono { font-family: 'JetBrains Mono', monospace; }
-    .glow-cyan { box-shadow: 0 0 25px rgba(6, 182, 212, 0.25); }
-    .glow-emerald { box-shadow: 0 0 25px rgba(16, 185, 129, 0.25); }
-    .grid-bg { background-size: 24px 24px; background-image: linear-gradient(to right, rgba(255, 255, 255, 0.03) 1px, transparent 1px), linear-gradient(to bottom, rgba(255, 255, 255, 0.03) 1px, transparent 1px); }
+    body { font-family: 'Plus Jakarta Sans', system-ui, sans-serif; background-color: #07090E; }
+    .mono { font-family: 'JetBrains Mono', ui-monospace, monospace; }
+    .panel { background: rgba(15, 23, 42, 0.9); border: 1px solid rgb(30, 41, 59); border-radius: 1rem; padding: 1rem; }
+    .label { font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: rgb(148, 163, 184); font-family: 'JetBrains Mono', ui-monospace, monospace; }
+    .swatch { display: inline-block; width: 14px; height: 3px; border-radius: 2px; vertical-align: middle; margin-right: 6px; }
+    canvas { display: block; }
   </style>
 </head>
-<body class="text-slate-100 min-h-screen flex flex-col antialiased selection:bg-cyan-500 selection:text-black">
+<body class="text-slate-100 min-h-screen antialiased">
 
-  <!-- TOP STATUS BAR -->
-  <header class="border-b border-slate-800/80 bg-slate-950/80 backdrop-blur-md sticky top-0 z-50 px-6 py-3.5 flex items-center justify-between">
-    <div class="flex items-center gap-4">
-      <div class="flex items-center gap-2.5">
-        <div class="h-3 w-3 rounded-full bg-cyan-400 animate-pulse"></div>
-        <span class="font-bold text-lg tracking-wider text-white mono">LATENT<span class="text-cyan-400">DRIVE</span></span>
+<header class="border-b border-slate-800 bg-slate-950/80 backdrop-blur sticky top-0 z-50 px-6 py-3 flex items-center justify-between">
+  <div class="flex items-center gap-4">
+    <div class="flex items-center gap-2.5">
+      <div class="h-3 w-3 rounded-full bg-cyan-400 animate-pulse"></div>
+      <span class="font-bold text-lg tracking-wider mono">LATENT<span class="text-cyan-400">DRIVE</span></span>
+    </div>
+    <span class="text-xs px-2.5 py-1 rounded-full bg-cyan-950/80 text-cyan-300 border border-cyan-800/60 font-semibold uppercase">Planning Cockpit</span>
+    <span id="planner-pill" class="text-xs px-2.5 py-1 rounded-full border mono">loading…</span>
+  </div>
+  <div class="flex items-center gap-3 text-xs mono">
+    <div class="bg-slate-900 border border-slate-800 px-3 py-1.5 rounded-lg">PLANNER <span class="text-purple-400 font-bold" id="top-latency">--</span></div>
+    <div class="bg-slate-900 border border-slate-800 px-3 py-1.5 rounded-lg">DEVICE <span class="text-emerald-400 font-bold" id="top-device">--</span></div>
+  </div>
+</header>
+
+<main class="p-5 grid grid-cols-12 gap-5 max-w-[1800px] mx-auto">
+
+  <!-- LEFT: scene + camera -->
+  <section class="col-span-12 xl:col-span-7 flex flex-col gap-5">
+    <div class="panel">
+      <div class="flex items-center justify-between mb-2">
+        <span class="label">Driving scene</span>
+        <span id="split-badge" class="text-[11px] px-2 py-0.5 rounded-full border font-semibold uppercase mono"></span>
       </div>
-      <span class="text-xs px-2.5 py-1 rounded-full bg-cyan-950/80 text-cyan-300 border border-cyan-800/60 font-semibold tracking-wide uppercase">
-        V-JEPA 2 World Model // Level 1 Baseline
-      </span>
-      <span class="text-xs px-2 py-0.5 rounded bg-slate-800 text-slate-400 mono">nuScenes Mini [10 Scenes]</span>
+      <select id="scene-select" class="w-full bg-slate-950 border border-slate-800 text-slate-200 text-sm rounded-xl px-3 py-2 focus:outline-none focus:border-cyan-500"></select>
+      <p id="scene-desc" class="text-xs text-slate-400 mt-2"></p>
     </div>
 
-    <!-- Telemetry Pills -->
-    <div class="flex items-center gap-4 text-xs mono">
-      <div class="bg-slate-900 border border-slate-800 px-3 py-1.5 rounded-lg flex items-center gap-2">
-        <span class="text-slate-400 uppercase">Val Correlation:</span>
-        <span class="text-emerald-400 font-bold" id="top-val-cos">--</span>
+    <div class="panel">
+      <div class="flex items-center justify-between mb-2">
+        <div class="flex items-center gap-2"><span class="h-2 w-2 rounded-full bg-red-500 animate-pulse"></span><span class="label">CAM_FRONT · predicted plans projected on the road</span></div>
+        <span class="text-xs text-slate-400 mono" id="frame-label">--</span>
       </div>
-      <div class="bg-slate-900 border border-slate-800 px-3 py-1.5 rounded-lg flex items-center gap-2">
-        <span class="text-slate-400 uppercase">Val R²:</span>
-        <span class="text-cyan-400 font-bold" id="top-val-r2">--</span>
+      <div class="relative w-full aspect-[16/9] bg-black rounded-xl overflow-hidden border border-slate-800">
+        <img id="camera" class="absolute inset-0 w-full h-full" alt="CAM_FRONT">
+        <canvas id="cam-canvas" class="absolute inset-0 w-full h-full"></canvas>
+        <div class="absolute top-2 left-2 bg-slate-950/80 px-2.5 py-1.5 rounded-lg border border-slate-800 text-[11px] mono flex gap-3">
+          <span>v <span id="hud-speed" class="text-cyan-300">--</span></span>
+          <span>steer <span id="hud-steer" class="text-cyan-300">--</span></span>
+          <span>thr <span id="hud-thr" class="text-emerald-300">--</span></span>
+          <span>brk <span id="hud-brk" class="text-rose-300">--</span></span>
+        </div>
       </div>
-      <div class="bg-slate-900 border border-slate-800 px-3 py-1.5 rounded-lg flex items-center gap-2">
-        <span class="text-slate-400 uppercase">Predictor Latency:</span>
-        <span class="text-purple-400 font-bold" id="top-latency">-- ms</span>
+      <div class="mt-3 flex items-center gap-2">
+        <button id="btn-prev" class="px-2.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs mono">◀</button>
+        <button id="btn-play" class="px-3 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-black text-xs font-bold mono w-40">▶ REPLAY 2 Hz</button>
+        <button id="btn-next" class="px-2.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs mono">▶</button>
+        <input id="slider" type="range" min="0" max="0" value="0" class="flex-1 accent-cyan-400">
       </div>
-      <div class="bg-emerald-950/60 border border-emerald-800/60 text-emerald-300 px-3 py-1.5 rounded-lg flex items-center gap-1.5">
-        <span class="h-2 w-2 rounded-full bg-emerald-400"></span>
-        <span id="top-device">MPS ACCELERATED</span>
+      <div class="mt-3 flex flex-wrap gap-4 text-xs text-slate-300 mono" id="layer-toggles"></div>
+    </div>
+  </section>
+
+  <!-- RIGHT: BEV + analytics -->
+  <section class="col-span-12 xl:col-span-5 flex flex-col gap-5">
+    <div class="panel">
+      <div class="flex items-center justify-between mb-2">
+        <span class="label">Bird's-eye view · ego frame (x forward ↑, y left ←)</span>
+        <span id="hindsight-label" class="text-[11px] mono text-pink-300"></span>
+      </div>
+      <div class="relative w-full h-[380px] bg-slate-950 rounded-xl border border-slate-800 overflow-hidden">
+        <canvas id="bev" class="w-full h-full"></canvas>
       </div>
     </div>
-  </header>
 
-  <!-- MAIN COCKPIT VIEW -->
-  <main class="flex-1 p-6 grid grid-cols-12 gap-6 max-w-[1750px] w-full mx-auto">
-
-    <!-- LEFT COLUMN: Scene Selector & Camera Viewport (5 Cols) -->
-    <section class="col-span-12 lg:col-span-5 flex flex-col gap-5">
-
-      <!-- Scene Controller -->
-      <div class="bg-slate-900/90 border border-slate-800 rounded-2xl p-5 shadow-xl">
-        <div class="flex items-center justify-between mb-3">
-          <h2 class="text-sm font-semibold tracking-wide text-slate-300 uppercase mono flex items-center gap-2">
-            <svg class="w-4 h-4 text-cyan-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 20l-5.447-2.724A1 1 0 013 16.382V5.618a1 1 0 011.447-.894L9 7m0 13l6-3m-6 3V7m6 10l4.553 2.276A1 1 0 0021 18.382V7.618a1 1 0 00-.553-.894L15 4m0 13V4m0 0L9 7"/></svg>
-            Driving Scene Selector
-          </h2>
-          <span id="scene-badge" class="text-[11px] px-2 py-0.5 rounded-full bg-emerald-950 text-emerald-400 border border-emerald-800 font-semibold uppercase">
-            Held-Out Val
-          </span>
-        </div>
-        <select id="scene-select" class="w-full bg-slate-950 border border-slate-800 text-slate-200 text-sm rounded-xl px-3.5 py-2.5 focus:outline-none focus:border-cyan-500 font-medium">
-          <!-- Populated by JS -->
-        </select>
-        <p id="scene-desc" class="text-xs text-slate-400 mt-2.5 leading-relaxed"></p>
+    <div class="grid grid-cols-2 gap-5">
+      <div class="panel">
+        <span class="label">Mode confidence (K candidate futures)</span>
+        <div id="modes" class="mt-2 flex flex-col gap-1.5"></div>
       </div>
-
-      <!-- Live Front Camera Viewport -->
-      <div class="bg-slate-900/90 border border-slate-800 rounded-2xl p-5 shadow-xl flex-1 flex flex-col">
-        <div class="flex items-center justify-between mb-3">
-          <div class="flex items-center gap-2">
-            <span class="h-2 w-2 rounded-full bg-red-500 animate-pulse"></span>
-            <span class="text-xs font-bold uppercase tracking-wider text-slate-300 mono">EGO CAM_FRONT FEED</span>
-          </div>
-          <span class="text-xs text-slate-400 mono" id="frame-counter">Frame: 0 / 0</span>
-        </div>
-
-        <!-- Video Frame Viewport -->
-        <div class="relative aspect-[16/9] w-full bg-black rounded-xl overflow-hidden border border-slate-800/80 flex items-center justify-center group">
-          <img id="camera-frame" src="" alt="Camera Stream" class="w-full h-full object-cover transition-opacity duration-150">
-          <div class="absolute bottom-3 left-3 bg-slate-950/80 backdrop-blur-md px-3 py-1.5 rounded-lg border border-slate-800/80 text-[11px] mono text-slate-300">
-            TIMESTAMP: <span id="frame-timestamp" class="text-cyan-400">0.00s</span>
-          </div>
-          <div class="absolute top-3 right-3 bg-slate-950/80 backdrop-blur-md px-2.5 py-1 rounded text-[11px] mono text-slate-400 border border-slate-800">
-            384×384 // 2Hz Standard
-          </div>
-        </div>
-
-        <!-- Scrubber Controls -->
-        <div class="mt-4 flex flex-col gap-2.5">
-          <div class="flex items-center gap-3">
-            <button id="btn-play" class="p-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 transition">
-              <svg class="w-4 h-4" fill="currentColor" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
-            </button>
-            <input id="frame-slider" type="range" min="0" max="39" value="0" class="w-full h-1.5 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-cyan-400">
-          </div>
-          <div class="flex justify-between text-[11px] text-slate-500 mono px-1">
-            <span>PAST BUFFER [8 Frames]</span>
-            <span class="text-cyan-400 font-semibold">T_NOW</span>
-            <span>FUTURE HORIZON [8-16 Frames]</span>
-          </div>
-        </div>
+      <div class="panel">
+        <span class="label">Control command (Pure Pursuit + PID)</span>
+        <div id="control" class="mt-2 flex flex-col gap-2 text-xs mono"></div>
       </div>
+    </div>
 
-    </section>
+    <div class="grid grid-cols-2 gap-5">
+      <div class="panel"><span class="label">Speed profile (m/s)</span><div class="h-[130px] mt-1"><canvas id="chart-speed" class="w-full h-full"></canvas></div></div>
+      <div class="panel"><span class="label">Heading profile (deg)</span><div class="h-[130px] mt-1"><canvas id="chart-heading" class="w-full h-full"></canvas></div></div>
+    </div>
 
-    <!-- RIGHT COLUMN: 2D Latent Manifold & Simulation Cockpit (7 Cols) -->
-    <section class="col-span-12 lg:col-span-7 flex flex-col gap-5">
+    <div class="grid grid-cols-4 gap-3" id="cards"></div>
+  </section>
+</main>
 
-      <!-- Action Simulation Bar -->
-      <div class="bg-gradient-to-r from-slate-900 to-slate-950 border border-slate-800 rounded-2xl p-5 shadow-xl flex items-center justify-between">
-        <div class="flex items-center gap-4">
-          <div class="flex flex-col">
-            <span class="text-xs uppercase text-slate-400 font-semibold mono">Prediction Horizon</span>
-            <span class="text-sm font-bold text-white mt-0.5" id="horizon-label">1 Step (4.0s into future)</span>
-          </div>
-          <div class="flex gap-1.5 bg-slate-950 p-1 rounded-xl border border-slate-800">
-            <button class="horizon-btn px-3 py-1.5 rounded-lg text-xs font-semibold mono bg-cyan-500 text-black transition" data-step="1">t+1 (4s)</button>
-            <button class="horizon-btn px-3 py-1.5 rounded-lg text-xs font-semibold mono text-slate-400 hover:text-white transition" data-step="2">t+2 (8s)</button>
-            <button class="horizon-btn px-3 py-1.5 rounded-lg text-xs font-semibold mono text-slate-400 hover:text-white transition" data-step="3">t+3 (12s)</button>
-            <button class="horizon-btn px-3 py-1.5 rounded-lg text-xs font-semibold mono text-slate-400 hover:text-white transition" data-step="4">t+4 (16s)</button>
-          </div>
-        </div>
+<script>
+const COLORS = {
+  selected: '#22D3EE', mode: '#A78BFA', gt: '#10B981', cv: '#94A3B8',
+  executed: '#F59E0B', hindsight: '#F472B6', past: '#64748B',
+};
+const LAYERS = [
+  ['selected', 'Selected plan', true], ['modes', 'Other modes', true], ['gt', 'Ground truth', true],
+  ['cv', 'CV prior', false], ['executed', 'Controller path', true], ['hindsight', 'Plan from t−1.5 s', true],
+];
+const layerOn = Object.fromEntries(LAYERS.map(([k, , on]) => [k, on]));
+const SPLIT_STYLE = {
+  test: ['Held-out test', 'bg-rose-950 text-rose-300 border-rose-800'],
+  inner_val: ['Inner-val', 'bg-amber-950 text-amber-300 border-amber-800'],
+  train: ['Train', 'bg-emerald-950 text-emerald-300 border-emerald-800'],
+  unused: ['Unused', 'bg-slate-900 text-slate-400 border-slate-700'],
+};
 
-        <button id="btn-simulate" class="bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 text-black font-bold text-sm px-6 py-3 rounded-xl shadow-lg glow-cyan transition transform active:scale-95 flex items-center gap-2">
-          <svg class="w-4 h-4 animate-spin hidden" id="sim-spinner" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z"></path></svg>
-          <span id="sim-text">EXECUTE LATENT PREDICTION</span>
-        </button>
-      </div>
+let scenes = [], pairs = [], cursor = 0, playing = false, last = null;
 
-      <!-- 2D PCA Trajectory Canvas & Telemetry Grid -->
-      <div class="bg-slate-900/90 border border-slate-800 rounded-2xl p-5 shadow-xl flex-1 flex flex-col">
-        <div class="flex items-center justify-between mb-4">
-          <div>
-            <h3 class="text-sm font-bold tracking-wider text-slate-200 uppercase mono">2D PCA Latent Space Trajectory Manifold</h3>
-            <p class="text-xs text-slate-400 mt-0.5">Continuous trajectory projection comparing Ground Truth future vs. LatentDrive simulated path</p>
-          </div>
-          <div class="flex items-center gap-4 text-xs mono">
-            <span class="flex items-center gap-1.5 text-emerald-400"><span class="h-2.5 w-2.5 rounded-full bg-emerald-500"></span> Ground Truth</span>
-            <span class="flex items-center gap-1.5 text-rose-400"><span class="h-2.5 w-2.5 rounded-full bg-rose-500"></span> Predicted</span>
-          </div>
-        </div>
+async function getJSON(url) { const r = await fetch(url); if (!r.ok) throw new Error(url); return r.json(); }
+const fmt = (v, d = 2) => (v === null || v === undefined) ? '--' : Number(v).toFixed(d);
 
-        <!-- Canvas Container -->
-        <div class="relative w-full h-[340px] bg-slate-950 rounded-xl border border-slate-800/80 overflow-hidden grid-bg flex items-center justify-center">
-          <canvas id="pca-canvas" width="700" height="340" class="w-full h-full"></canvas>
-          <div id="canvas-overlay" class="absolute inset-0 bg-slate-950/60 backdrop-blur-sm flex flex-col items-center justify-center text-slate-400 text-xs mono gap-2">
-            <svg class="w-8 h-8 text-cyan-400/80 animate-pulse" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M13 10V3L4 14h7v7l9-11h-7z"/></svg>
-            Click "EXECUTE LATENT PREDICTION" to project future trajectory
-          </div>
-        </div>
+async function init() {
+  const st = await getJSON('/api/status');
+  const pill = document.getElementById('planner-pill');
+  pill.textContent = st.planner.trained ? `MODEL ${st.planner.label}` : 'NO CHECKPOINT · CV PRIOR ONLY';
+  pill.className = 'text-xs px-2.5 py-1 rounded-full border mono ' + (st.planner.trained
+    ? 'bg-emerald-950/70 text-emerald-300 border-emerald-800' : 'bg-amber-950/70 text-amber-300 border-amber-700');
+  document.getElementById('top-device').textContent = st.device.toUpperCase();
 
-        <!-- Performance Telemetry Cards -->
-        <div class="grid grid-cols-4 gap-4 mt-5">
-          <div class="bg-slate-950 border border-slate-800/80 p-3.5 rounded-xl">
-            <span class="text-[11px] uppercase tracking-wider text-slate-400 mono">Directional Alignment</span>
-            <div class="text-xl font-bold text-emerald-400 mono mt-1" id="metric-cosine">--</div>
-            <span class="text-[10px] text-slate-500">Target: ≥ 80.0%</span>
-          </div>
+  const tog = document.getElementById('layer-toggles');
+  LAYERS.forEach(([k, label]) => {
+    const color = k === 'modes' ? COLORS.mode : COLORS[k];
+    const el = document.createElement('label');
+    el.className = 'flex items-center gap-1.5 cursor-pointer select-none';
+    el.innerHTML = `<input type="checkbox" ${layerOn[k] ? 'checked' : ''} class="accent-cyan-400"><span class="swatch" style="background:${color}"></span>${label}`;
+    el.querySelector('input').addEventListener('change', e => { layerOn[k] = e.target.checked; if (last) render(last); });
+    tog.appendChild(el);
+  });
 
-          <div class="bg-slate-950 border border-slate-800/80 p-3.5 rounded-xl">
-            <span class="text-[11px] uppercase tracking-wider text-slate-400 mono">Dimensional Rank</span>
-            <div class="text-xl font-bold text-cyan-400 mono mt-1" id="metric-rank">--</div>
-            <span class="text-[10px] text-slate-500">Target: ≥ 10.0 dims</span>
-          </div>
+  scenes = await getJSON('/api/scenes');
+  const sel = document.getElementById('scene-select');
+  scenes.forEach(s => {
+    const o = document.createElement('option');
+    o.value = s.name;
+    o.textContent = `[${SPLIT_STYLE[s.split][0]}] ${s.name} · ${s.location} · ${s.num_pairs} frames`;
+    sel.appendChild(o);
+  });
+  // Deep link: /?scene=scene-0061&step=12
+  const params = new URLSearchParams(location.search);
+  const start = scenes.find(s => s.name === params.get('scene'))
+    || scenes.find(s => s.split === 'test') || scenes[0];
+  sel.value = start.name;
+  sel.addEventListener('change', e => loadScene(e.target.value));
+  document.getElementById('slider').addEventListener('input', e => go(parseInt(e.target.value)));
+  document.getElementById('btn-prev').addEventListener('click', () => go(cursor - 1));
+  document.getElementById('btn-next').addEventListener('click', () => go(cursor + 1));
+  document.getElementById('btn-play').addEventListener('click', togglePlay);
+  window.addEventListener('resize', () => last && render(last));
+  await loadScene(start.name, parseInt(params.get('step') || '0'));
+}
 
-          <div class="bg-slate-950 border border-slate-800/80 p-3.5 rounded-xl">
-            <span class="text-[11px] uppercase tracking-wider text-slate-400 mono">Model Latency</span>
-            <div class="text-xl font-bold text-purple-400 mono mt-1" id="metric-latency">--</div>
-            <span class="text-[10px] text-slate-500">Real-time Budget: ≤ 50ms</span>
-          </div>
+async function loadScene(name, step = 0) {
+  const s = scenes.find(x => x.name === name);
+  const [label, cls] = SPLIT_STYLE[s.split];
+  const badge = document.getElementById('split-badge');
+  badge.textContent = label;
+  badge.className = 'text-[11px] px-2 py-0.5 rounded-full border font-semibold uppercase mono ' + cls;
+  document.getElementById('scene-desc').textContent = s.description;
+  pairs = (await getJSON('/api/scene/' + encodeURIComponent(name))).pairs;
+  const slider = document.getElementById('slider');
+  slider.max = pairs.length - 1;
+  await go(step);
+}
 
-          <div class="bg-slate-950 border border-slate-800/80 p-3.5 rounded-xl">
-            <span class="text-[11px] uppercase tracking-wider text-slate-400 mono">Scientific Status</span>
-            <div class="text-xs font-bold text-emerald-400 uppercase mono mt-2.5 flex items-center gap-1.5" id="metric-status">
-              <span class="h-2 w-2 rounded-full bg-emerald-400"></span> 4/4 Tests Pass
-            </div>
-          </div>
-        </div>
+async function go(i) {
+  if (!pairs.length) return;
+  cursor = Math.max(0, Math.min(pairs.length - 1, i));
+  document.getElementById('slider').value = cursor;
+  const data = await getJSON('/api/predict?pair=' + pairs[cursor].pair_idx);
+  const img = document.getElementById('camera');
+  await new Promise(res => { img.onload = res; img.onerror = res; img.src = data.image_url; });
+  last = data;
+  render(data);
+}
 
-      </div>
+async function togglePlay() {
+  playing = !playing;
+  const btn = document.getElementById('btn-play');
+  btn.textContent = playing ? '❚❚ PAUSE' : '▶ REPLAY 2 Hz';
+  while (playing) {
+    const t0 = performance.now();
+    if (cursor >= pairs.length - 1) { playing = false; btn.textContent = '▶ REPLAY 2 Hz'; break; }
+    await go(cursor + 1);
+    await new Promise(r => setTimeout(r, Math.max(0, 500 - (performance.now() - t0))));
+  }
+}
 
-    </section>
+// ---------------------------------------------------------------- rendering
+function fitCanvas(canvas) {
+  const dpr = window.devicePixelRatio || 1;
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr);
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  return [ctx, w, h];
+}
 
-  </main>
+function polyline(ctx, pts, color, width, dash = [], alpha = 1) {
+  if (!pts || pts.length < 2) return;
+  ctx.save();
+  ctx.globalAlpha = alpha; ctx.strokeStyle = color; ctx.lineWidth = width;
+  ctx.setLineDash(dash); ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  ctx.beginPath(); ctx.moveTo(pts[0][0], pts[0][1]);
+  for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+  ctx.stroke(); ctx.restore();
+}
 
-  <script>
-    let currentScenes = [];
-    let currentSceneIdx = 1; // Default: official held-out test scene (scene-0103)
-    let currentFrames = [];
-    let currentFrameIdx = 0;
-    let isPlaying = false;
-    let playTimer = null;
-    let selectedHorizon = 1;
+function dots(ctx, pts, color, r, alpha = 1) {
+  ctx.save(); ctx.globalAlpha = alpha; ctx.fillStyle = color;
+  pts.forEach(p => { ctx.beginPath(); ctx.arc(p[0], p[1], r, 0, 2 * Math.PI); ctx.fill(); });
+  ctx.restore();
+}
 
-    // Load initial scenes and live status
-    async function init() {
-      try {
-        const sRes = await fetch('/api/status');
-        const sData = await sRes.json();
-        document.getElementById('top-val-cos').textContent = `${sData.val_centered_rho} (ρ)`;
-        document.getElementById('top-val-r2').textContent = `+${sData.val_r2.toFixed(3)}`;
-        document.getElementById('top-latency').textContent = `${sData.predictor_latency_ms} ms`;
-        document.getElementById('top-device').textContent = `${sData.device.toUpperCase()} ACCELERATED`;
-      } catch (e) {
-        console.error("Status fetch failed", e);
-      }
+function render(d) {
+  document.getElementById('frame-label').textContent =
+    `frame ${d.frame_index + 1}/${d.num_frames} · t=${fmt(d.timestamp, 1)} s · step ${cursor + 1}/${pairs.length}`;
+  document.getElementById('top-latency').textContent = `${fmt(d.latency.planner_ms, 1)} ms`;
+  const c = d.control.first;
+  document.getElementById('hud-speed').textContent = `${fmt(d.inputs.speed, 1)} m/s`;
+  document.getElementById('hud-steer').textContent = `${c.steer >= 0 ? 'L' : 'R'} ${fmt(Math.abs(c.steer), 2)}`;
+  document.getElementById('hud-thr').textContent = fmt(c.throttle, 2);
+  document.getElementById('hud-brk').textContent = fmt(c.brake, 2);
+  drawCamera(d); drawBEV(d); drawModes(d); drawControl(d); drawProfiles(d); drawCards(d);
+}
 
-      const res = await fetch('/api/scenes');
-      currentScenes = await res.json();
+function drawCamera(d) {
+  const [ctx, w, h] = fitCanvas(document.getElementById('cam-canvas'));
+  const sx = w / d.image_size[0], sy = h / d.image_size[1];
+  const map = pts => pts.map(p => [p[0] * sx, p[1] * sy]);
+  const cam = d.camera;
+  if (layerOn.cv) polyline(ctx, map(cam.cv), COLORS.cv, 3, [8, 6], 0.9);
+  if (layerOn.modes) cam.modes.forEach((m, k) => {
+    if (k !== d.selected) polyline(ctx, map(m), COLORS.mode, 4, [], 0.25 + 0.7 * d.probs[k]);
+  });
+  if (layerOn.gt) polyline(ctx, map(cam.gt), COLORS.gt, 5, [], 0.95);
+  if (layerOn.executed) polyline(ctx, map(cam.executed), COLORS.executed, 3, [4, 5], 0.95);
+  if (layerOn.selected) {
+    polyline(ctx, map(cam.modes[d.selected]), '#000', 9, [], 0.35);
+    polyline(ctx, map(cam.modes[d.selected]), COLORS.selected, 6, [], 1);
+  }
+  const visible = cam.modes[d.selected].some(p => p[1] < d.image_size[1] && p[0] > 0 && p[0] < d.image_size[0]);
+  if (!visible) {
+    ctx.fillStyle = 'rgba(2,6,23,0.75)'; ctx.fillRect(w / 2 - 170, h - 34, 340, 24);
+    ctx.fillStyle = '#FCD34D'; ctx.font = '11px JetBrains Mono, monospace'; ctx.textAlign = 'center';
+    ctx.fillText('plan ends inside the camera blind zone — see BEV', w / 2, h - 18);
+    ctx.textAlign = 'start';
+  }
+}
 
-      const select = document.getElementById('scene-select');
-      select.innerHTML = '';
-      currentScenes.forEach(s => {
-        const opt = document.createElement('option');
-        opt.value = s.id;
-        opt.textContent = `[${s.split}] Scene ${s.id}: ${s.title}`;
-        if (s.id === currentSceneIdx) opt.selected = true;
-        select.appendChild(opt);
-      });
+function drawBEV(d) {
+  const [ctx, w, h] = fitCanvas(document.getElementById('bev'));
+  // Fit the future; keep at most ~8 m of history in view so the 1.5 s plan stays legible
+  const future = [[0, 0]].concat(d.gt, ...d.modes, d.cv_prior, d.control.executed);
+  const xs = future.map(p => p[0]), ys = future.map(p => p[1]);
+  const xMin = Math.min(-8, ...xs) - 1, xMax = Math.max(12, ...xs) + 3;
+  const yHalf = Math.max(5, ...ys.map(Math.abs)) + 2;
+  const scale = Math.min((h - 30) / (xMax - xMin), (w - 30) / (2 * yHalf));
+  const cx = w / 2, cy = h - 15 - (0 - xMin) * scale;
+  const S = p => [cx - p[1] * scale, cy - p[0] * scale];
 
-      select.addEventListener('change', (e) => loadScene(parseInt(e.target.value)));
-      loadScene(currentSceneIdx);
+  // grid every 5 m
+  ctx.strokeStyle = 'rgba(148,163,184,0.08)'; ctx.lineWidth = 1;
+  ctx.fillStyle = 'rgba(148,163,184,0.45)'; ctx.font = '10px JetBrains Mono, monospace';
+  for (let x = Math.ceil(xMin / 5) * 5; x <= xMax; x += 5) {
+    const [, py] = S([x, 0]); ctx.beginPath(); ctx.moveTo(0, py); ctx.lineTo(w, py); ctx.stroke();
+    ctx.fillText(`${x} m`, 6, py - 3);
+  }
+  for (let y = -Math.floor(yHalf / 5) * 5; y <= yHalf; y += 5) {
+    const [px] = S([0, y]); ctx.beginPath(); ctx.moveTo(px, 0); ctx.lineTo(px, h); ctx.stroke();
+  }
 
-      // Horizon buttons
-      document.querySelectorAll('.horizon-btn').forEach(btn => {
-        btn.addEventListener('click', (e) => {
-          document.querySelectorAll('.horizon-btn').forEach(b => {
-            b.className = 'horizon-btn px-3 py-1.5 rounded-lg text-xs font-semibold mono text-slate-400 hover:text-white transition';
-          });
-          btn.className = 'horizon-btn px-3 py-1.5 rounded-lg text-xs font-semibold mono bg-cyan-500 text-black transition';
-          selectedHorizon = parseInt(btn.dataset.step);
-          document.getElementById('horizon-label').textContent = `${selectedHorizon} Step (${selectedHorizon * 4}.0s into future)`;
-        });
-      });
+  const withOrigin = pts => [[0, 0]].concat(pts);
+  dots(ctx, d.past.map(S), COLORS.past, 3);
+  polyline(ctx, withOrigin(d.past.slice().reverse()).map(S), COLORS.past, 2, [], 0.7);
+  if (layerOn.cv) polyline(ctx, withOrigin(d.cv_prior).map(S), COLORS.cv, 2, [6, 5]);
+  if (layerOn.modes) d.modes.forEach((m, k) => {
+    if (k === d.selected) return;
+    polyline(ctx, withOrigin(m).map(S), COLORS.mode, 2.5, [], 0.2 + 0.75 * d.probs[k]);
+    dots(ctx, m.map(S), COLORS.mode, 2.5, 0.2 + 0.75 * d.probs[k]);
+  });
+  if (layerOn.hindsight && d.hindsight) {
+    polyline(ctx, d.hindsight.path.map(S), COLORS.hindsight, 2, [3, 4]);
+    dots(ctx, [S(d.hindsight.path[d.hindsight.path.length - 1])], COLORS.hindsight, 4);
+  }
+  if (layerOn.gt) { polyline(ctx, withOrigin(d.gt).map(S), COLORS.gt, 3.5); dots(ctx, d.gt.map(S), COLORS.gt, 4); }
+  if (layerOn.executed) polyline(ctx, d.control.executed.map(S), COLORS.executed, 2.5, [4, 4]);
+  if (layerOn.selected) {
+    const sel = d.modes[d.selected];
+    polyline(ctx, withOrigin(sel).map(S), COLORS.selected, 4);
+    dots(ctx, sel.map(S), COLORS.selected, 4.5);
+    sel.forEach((p, i) => {
+      const [px, py] = S(p); ctx.fillStyle = '#A5F3FC'; ctx.fillText(`${(i + 1) * d.dt}s`, px + 7, py + 3);
+    });
+  }
+  const t = d.control.first.target_xy;
+  if (layerOn.executed && (t[0] || t[1])) {
+    const [tx, ty] = S(t); ctx.strokeStyle = COLORS.executed; ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.arc(tx, ty, 6, 0, 2 * Math.PI); ctx.stroke();
+  }
 
-      document.getElementById('btn-simulate').addEventListener('click', runSimulation);
-      document.getElementById('btn-play').addEventListener('click', togglePlay);
-      document.getElementById('frame-slider').addEventListener('input', (e) => showFrame(parseInt(e.target.value)));
-    }
+  // ego box (≈4.1 m × 1.7 m, rear-axle origin)
+  const corners = [[3.4, 0.85], [3.4, -0.85], [-0.7, -0.85], [-0.7, 0.85]].map(S);
+  ctx.fillStyle = 'rgba(34,211,238,0.18)'; ctx.strokeStyle = '#22D3EE'; ctx.lineWidth = 1.5;
+  ctx.beginPath(); corners.forEach((p, i) => i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1]));
+  ctx.closePath(); ctx.fill(); ctx.stroke();
 
-    async function loadScene(idx) {
-      currentSceneIdx = idx;
-      const s = currentScenes[idx];
-      document.getElementById('scene-desc').textContent = `${s.description} — ${s.samples} sample frames recorded at 2 Hz.`;
-      
-      const badge = document.getElementById('scene-badge');
-      if (s.split === 'Held-Out Val') {
-        badge.className = 'text-[11px] px-2 py-0.5 rounded-full bg-rose-950 text-rose-400 border border-rose-800 font-semibold uppercase';
-        badge.textContent = 'Held-Out Unseen Road';
-      } else {
-        badge.className = 'text-[11px] px-2 py-0.5 rounded-full bg-emerald-950 text-emerald-400 border border-emerald-800 font-semibold uppercase';
-        badge.textContent = 'Training Split';
-      }
+  document.getElementById('hindsight-label').textContent = d.hindsight
+    ? `plan from t−1.5 s missed current pose by ${fmt(d.hindsight.endpoint_error_m)} m` : '';
+}
 
-      const res = await fetch(`/api/scene/${idx}`);
-      const data = await res.json();
-      currentFrames = data.frames;
+function drawModes(d) {
+  const el = document.getElementById('modes');
+  const order = d.probs.map((p, k) => k).sort((a, b) => d.probs[b] - d.probs[a]);
+  el.innerHTML = order.map(k => {
+    const p = d.probs[k], isSel = k === d.selected;
+    const ade = d.modes[k].reduce((s, q, i) => s + Math.hypot(q[0] - d.gt[i][0], q[1] - d.gt[i][1]), 0) / d.gt.length;
+    return `<div class="flex items-center gap-2 text-[11px] mono">
+      <span class="w-10 ${isSel ? 'text-cyan-300 font-bold' : 'text-slate-400'}">${isSel ? '▶ ' : ''}m${k}</span>
+      <div class="flex-1 h-2.5 bg-slate-800 rounded"><div class="h-full rounded" style="width:${(p * 100).toFixed(1)}%;background:${isSel ? COLORS.selected : COLORS.mode}"></div></div>
+      <span class="w-12 text-right text-slate-300">${(p * 100).toFixed(1)}%</span>
+      <span class="w-16 text-right text-slate-500">${ade.toFixed(2)} m</span>
+    </div>`;
+  }).join('') + `<div class="text-[10px] text-slate-500 mono mt-1">bar = confidence · right = ADE vs ground truth</div>`;
+}
 
-      const slider = document.getElementById('frame-slider');
-      slider.max = currentFrames.length - 1;
-      slider.value = 0;
-      showFrame(0);
-    }
+function bar(label, v, color, signed = false) {
+  const pct = signed ? Math.abs(v) * 50 : v * 100;
+  const left = signed ? (v >= 0 ? 50 - pct : 50) : 0;
+  return `<div><div class="flex justify-between text-slate-400"><span>${label}</span><span class="text-slate-200">${fmt(v, 3)}</span></div>
+    <div class="relative h-2 bg-slate-800 rounded mt-0.5">${signed ? '<div class="absolute left-1/2 top-0 h-full w-px bg-slate-500"></div>' : ''}
+    <div class="absolute top-0 h-full rounded" style="left:${left}%;width:${pct}%;background:${color}"></div></div></div>`;
+}
 
-    function showFrame(idx) {
-      if (idx < 0 || idx >= currentFrames.length) return;
-      currentFrameIdx = idx;
-      document.getElementById('frame-slider').value = idx;
-      document.getElementById('camera-frame').src = `/image/${encodeURIComponent(currentFrames[idx])}`;
-      document.getElementById('frame-counter').textContent = `Frame: ${idx + 1} / ${currentFrames.length}`;
-      document.getElementById('frame-timestamp').textContent = `${(idx * 0.5).toFixed(2)}s`;
-    }
+function drawControl(d) {
+  const c = d.control.first;
+  const err = d.control.tracking_error_m;
+  document.getElementById('control').innerHTML =
+    bar('steer (+ left)', c.steer, COLORS.selected, true) +
+    bar('throttle', c.throttle, COLORS.gt) +
+    bar('brake', c.brake, '#F43F5E') +
+    `<div class="text-slate-400 mt-1">target speed <span class="text-slate-200">${fmt(c.target_speed)} m/s</span></div>
+     <div class="text-slate-400">tracking err @1.5 s <span class="text-amber-300">${fmt(err[err.length - 1])} m</span></div>`;
+}
 
-    function togglePlay() {
-      isPlaying = !isPlaying;
-      const btn = document.getElementById('btn-play');
-      if (isPlaying) {
-        btn.innerHTML = '<svg class="w-4 h-4" fill="currentColor" viewBox="0 0 24 24"><path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/></svg>';
-        playTimer = setInterval(() => {
-          let next = (currentFrameIdx + 1) % currentFrames.length;
-          showFrame(next);
-        }, 500);
-      } else {
-        btn.innerHTML = '<svg class="w-4 h-4" fill="currentColor" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>';
-        clearInterval(playTimer);
-      }
-    }
+function lineChart(id, series, unit) {
+  const [ctx, w, h] = fitCanvas(document.getElementById(id));
+  const pad = { l: 34, r: 8, t: 8, b: 18 };
+  const xs = series.flatMap(s => s.x), ys = series.flatMap(s => s.y);
+  const x0 = Math.min(...xs), x1 = Math.max(...xs);
+  let y0 = Math.min(...ys), y1 = Math.max(...ys);
+  const span = Math.max(y1 - y0, unit === 'deg' ? 4 : 1);
+  y0 -= 0.15 * span; y1 = y0 + 1.3 * span;
+  const X = x => pad.l + (x - x0) / (x1 - x0 || 1) * (w - pad.l - pad.r);
+  const Y = y => h - pad.b - (y - y0) / (y1 - y0) * (h - pad.t - pad.b);
+  ctx.fillStyle = 'rgba(148,163,184,0.6)'; ctx.font = '10px JetBrains Mono, monospace';
+  ctx.strokeStyle = 'rgba(148,163,184,0.12)';
+  for (let k = 0; k <= 3; k++) {
+    const v = y0 + (y1 - y0) * k / 3, py = Y(v);
+    ctx.beginPath(); ctx.moveTo(pad.l, py); ctx.lineTo(w - pad.r, py); ctx.stroke();
+    ctx.fillText(v.toFixed(1), 2, py + 3);
+  }
+  [...new Set(series[0].x)].forEach(t => ctx.fillText(`${t}s`, X(t) - 8, h - 4));
+  series.forEach(s => {
+    polyline(ctx, s.x.map((x, i) => [X(x), Y(s.y[i])]), s.color, 2, s.dash || []);
+    if (s.dots) dots(ctx, s.x.map((x, i) => [X(x), Y(s.y[i])]), s.color, 3);
+  });
+}
 
-    async function runSimulation() {
-      const spinner = document.getElementById('sim-spinner');
-      const text = document.getElementById('sim-text');
-      spinner.classList.remove('hidden');
-      text.textContent = 'SIMULATING IN LATENT SPACE...';
+function drawProfiles(d) {
+  const p = d.profiles;
+  const speed = [
+    { x: p.t, y: p.gt_speed, color: COLORS.gt, dots: true },
+    { x: p.t, y: p.pred_speed, color: COLORS.selected, dots: true },
+    { x: p.t, y: p.exec_speed, color: COLORS.executed, dash: [4, 4] },
+  ];
+  if (d.velocity_probe) speed.push({ x: [0], y: [d.velocity_probe.speed], color: '#E879F9', dots: true });
+  lineChart('chart-speed', speed, 'm/s');
+  lineChart('chart-heading', [
+    { x: p.t, y: p.gt_heading_deg, color: COLORS.gt, dots: true },
+    { x: p.t, y: p.pred_heading_deg, color: COLORS.selected, dots: true },
+  ], 'deg');
+}
 
-      try {
-        const res = await fetch('/api/simulate', {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({
-            scene_idx: currentSceneIdx,
-            horizon: selectedHorizon,
-            start_frame: currentFrameIdx,
-          })
-        });
-        const data = await res.json();
+function card(label, value, sub, color) {
+  return `<div class="bg-slate-950 border border-slate-800 p-3 rounded-xl">
+    <div class="text-[10px] uppercase tracking-wider text-slate-400 mono">${label}</div>
+    <div class="text-lg font-bold mono mt-0.5" style="color:${color}">${value}</div>
+    <div class="text-[10px] text-slate-500 mono">${sub}</div></div>`;
+}
 
-        // Update UI
-        document.getElementById('canvas-overlay').classList.add('hidden');
-        document.getElementById('metric-cosine').textContent = `${(data.avg_cosine * 100).toFixed(1)}% (ρ=${data.centered_rho.toFixed(2)})`;
-        document.getElementById('metric-rank').textContent = `${data.effective_rank} dims`;
-        document.getElementById('metric-latency').textContent = `${data.predictor_latency_ms} ms`;
-        document.getElementById('top-latency').textContent = `${data.predictor_latency_ms} ms`;
+function drawCards(d) {
+  const m = d.metrics;
+  const probe = d.velocity_probe;
+  document.getElementById('cards').innerHTML =
+    card('Top-1 ADE', `${fmt(m.ade)} m`, `FDE ${fmt(m.fde)} m`, COLORS.selected) +
+    card(`Best-of-${d.modes.length} ADE`, `${fmt(m.min_ade)} m`, `FDE ${fmt(m.min_fde)} m`, COLORS.mode) +
+    card('CV prior ADE', `${fmt(m.cv_ade)} m`, `FDE ${fmt(m.cv_fde)} m`, COLORS.cv) +
+    card('Hindsight', d.hindsight ? `${fmt(d.hindsight.endpoint_error_m)} m` : '--', 'plan t−1.5 s → now', COLORS.hindsight) +
+    card('Input v / ω', `${fmt(d.inputs.speed, 1)}`, `ω ${fmt(d.inputs.yaw_rate, 3)} rad/s`, '#E2E8F0') +
+    card('Probe v / ω', probe ? fmt(probe.speed, 1) : '--', probe ? `ω ${fmt(probe.yaw_rate, 3)} rad/s` : 'no model', '#E879F9') +
+    card('Planner', `${fmt(d.latency.planner_ms, 1)} ms`, 'predictor + decoder', '#C084FC') +
+    card('Controller', `${fmt(d.latency.control_ms, 1)} ms`, '1.5 s preview @ 20 Hz', COLORS.executed);
+}
 
-        drawPCA(data.pca_gt_path, data.pca_pred_path);
-      } catch (err) {
-        console.error(err);
-      } finally {
-        spinner.classList.add('hidden');
-        text.textContent = 'EXECUTE LATENT PREDICTION';
-      }
-    }
-
-    function drawPCA(gtPath, predPath) {
-      const canvas = document.getElementById('pca-canvas');
-      const ctx = canvas.getContext('2d');
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
-
-      // Find bounding box for scaling
-      const allPts = gtPath.concat(predPath);
-      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-      allPts.forEach(p => {
-        minX = Math.min(minX, p[0]); maxX = Math.max(maxX, p[0]);
-        minY = Math.min(minY, p[1]); maxY = Math.max(maxY, p[1]);
-      });
-
-      const padX = (maxX - minX) * 0.25 || 2.0;
-      const padY = (maxY - minY) * 0.25 || 2.0;
-      minX -= padX; maxX += padX;
-      minY -= padY; maxY += padY;
-
-      function toScreen(pt) {
-        const x = 50 + ((pt[0] - minX) / (maxX - minX)) * (canvas.width - 100);
-        const y = canvas.height - 50 - ((pt[1] - minY) / (maxY - minY)) * (canvas.height - 100);
-        return [x, y];
-      }
-
-      // Draw connection lines between matching steps
-      for (let i = 0; i < gtPath.length; i++) {
-        const g = toScreen(gtPath[i]);
-        const p = toScreen(predPath[i]);
-        ctx.beginPath();
-        ctx.setLineDash([3, 3]);
-        ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
-        ctx.moveTo(g[0], g[1]);
-        ctx.lineTo(p[0], p[1]);
-        ctx.stroke();
-        ctx.setLineDash([]);
-      }
-
-      // Draw Ground Truth line (Emerald)
-      ctx.beginPath();
-      ctx.strokeStyle = '#10B981';
-      ctx.lineWidth = 3.5;
-      gtPath.forEach((pt, i) => {
-        const s = toScreen(pt);
-        if (i === 0) ctx.moveTo(s[0], s[1]);
-        else ctx.lineTo(s[0], s[1]);
-      });
-      ctx.stroke();
-
-      // Draw Predicted line (Rose)
-      ctx.beginPath();
-      ctx.strokeStyle = '#F43F5E';
-      ctx.lineWidth = 3.0;
-      ctx.setLineDash([5, 5]);
-      predPath.forEach((pt, i) => {
-        const s = toScreen(pt);
-        if (i === 0) ctx.moveTo(s[0], s[1]);
-        else ctx.lineTo(s[0], s[1]);
-      });
-      ctx.stroke();
-      ctx.setLineDash([]);
-
-      // Draw GT nodes
-      gtPath.forEach((pt, i) => {
-        const s = toScreen(pt);
-        ctx.beginPath();
-        ctx.arc(s[0], s[1], i === 0 ? 7 : 5, 0, Math.PI * 2);
-        ctx.fillStyle = i === 0 ? '#FFFFFF' : '#10B981';
-        ctx.fill();
-        ctx.strokeStyle = '#064E3B';
-        ctx.lineWidth = 2;
-        ctx.stroke();
-
-        ctx.fillStyle = '#6EE7B7';
-        ctx.font = '10px JetBrains Mono';
-        ctx.fillText(i === 0 ? 't0 (Past)' : `t+${i}`, s[0] + 8, s[1] - 8);
-      });
-
-      // Draw Pred nodes
-      predPath.forEach((pt, i) => {
-        if (i === 0) return; // skip t0 shared start
-        const s = toScreen(pt);
-        ctx.beginPath();
-        ctx.rect(s[0] - 5, s[1] - 5, 10, 10);
-        ctx.fillStyle = '#F43F5E';
-        ctx.fill();
-        ctx.strokeStyle = '#881337';
-        ctx.lineWidth = 2;
-        ctx.stroke();
-
-        ctx.fillStyle = '#FDA4AF';
-        ctx.font = '10px JetBrains Mono';
-        ctx.fillText(`pred_${i}`, s[0] + 8, s[1] + 14);
-      });
-    }
-
-    init();
-  </script>
+init();
+</script>
 </body>
 </html>
 """
 
 
 def main():
-    import argparse
-    parser = argparse.ArgumentParser(description="LatentDrive Mission Control Server")
-    parser.add_argument("--port", type=int, default=8050, help="Web server port (default: 8050)")
+    global DATASET, PLANNER
+    parser = argparse.ArgumentParser(description="LatentDrive Planning Cockpit")
+    parser.add_argument("--port", type=int, default=8050)
+    parser.add_argument("--checkpoint", type=str, default=None,
+                        help="LatentWorldModelV2 checkpoint (default: newest results/checkpoints/best_model*.pt)")
+    parser.add_argument("--no-checkpoint", action="store_true", help="Run the constant-velocity prior only")
+    parser.add_argument("--cache", type=str, default=os.path.join(_PROJECT_ROOT, "data", "tokens_144_cache_mini.pt"))
+    parser.add_argument("--data_root", type=str, default=os.path.join(_PROJECT_ROOT, "data", "nuscenes_mini"))
+    parser.add_argument("--version", type=str, default=None)
     args = parser.parse_args()
 
-    init_engine()
+    version = args.version or ("v1.0-mini" if "mini" in args.data_root else "v1.0-trainval")
+    ckpt = None if args.no_checkpoint else (args.checkpoint or default_checkpoint())
 
-    # Security: Bind strictly to loopback interface 127.0.0.1
-    server_address = ("127.0.0.1", args.port)
-    httpd = HTTPServer(server_address, LatentCockpitHandler)
-    print("\n" + "="*65)
-    print("  🚀 LATENTDRIVE MISSION CONTROL COCKPIT IS LIVE!")
-    print("="*65)
-    print(f"  Access URL : http://localhost:{args.port}")
-    print("  Engine     : V-JEPA 2 ViT-Base (Frozen) + 3-Layer Predictor")
-    print("  Device     : Apple Silicon MPS Accelerated")
-    print("="*65 + "\n")
+    print("[Cockpit] Loading token cache and nuScenes metadata...")
+    DATASET = DemoDataset(args.cache, args.data_root, version)
+    print(f"  {len(DATASET.pair_anchor)} pairs across {len(DATASET.scene_pairs)} scenes")
+    PLANNER = LatentPlanner(ckpt, dt=DATASET.dt)
+    print(f"  Planner: {PLANNER.info['label']} on {PLANNER.device}")
+    if not PLANNER.info["trained"]:
+        print("  WARNING: no checkpoint found; showing the constant-velocity prior only.")
 
+    httpd = ThreadingHTTPServer(("127.0.0.1", args.port), CockpitHandler)
+    print(f"\n  LatentDrive Planning Cockpit → http://localhost:{args.port}\n")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
-        print("\n[Engine] Shutting down server gracefully...")
+        print("\n[Cockpit] Shutting down.")
         httpd.server_close()
 
 
