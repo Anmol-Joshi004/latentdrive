@@ -35,6 +35,12 @@ results/
 # Tensorboard logs
 runs/
 
+# Transient cluster operational & transfer scripts (not core library logic)
+*.sh
+scripts/*.sh
+slurm_logs/
+nohup*.log
+
 # Reference papers (large PDF binaries)
 papers/
 *.pdf

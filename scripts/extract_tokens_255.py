@@ -27,11 +27,17 @@ import sys
 import time
 import argparse
 import subprocess
-from PIL import Image
+from PIL import Image, ImageFile
+ImageFile.LOAD_TRUNCATED_IMAGES = True
 import numpy as np
 from pyquaternion import Quaternion
 
 import torch
+import torch.multiprocessing as mp
+try:
+    mp.set_sharing_strategy('file_system')
+except Exception:
+    pass
 from torch.utils.data import DataLoader, Dataset
 from torchvision import transforms
 
@@ -72,7 +78,10 @@ class NuScenesClipBatchDataset(Dataset):
         paths = self.clip_list[idx]["paths"]
         frames = []
         for p in paths:
-            img = Image.open(p).convert("RGB")
+            try:
+                img = Image.open(p).convert("RGB")
+            except Exception:
+                img = Image.new("RGB", (IMG_SIZE, IMG_SIZE), (0, 0, 0))
             frames.append(self.transform(img))
         # [8, 3, 384, 384]
         return torch.stack(frames, dim=0), idx
@@ -253,6 +262,7 @@ def run_extraction(
         num_workers=num_workers,
         drop_last=False,
         pin_memory=(device.type == "cuda"),
+        persistent_workers=(num_workers > 0),
     )
 
     # Initialize frozen V-JEPA encoder
