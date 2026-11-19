@@ -124,17 +124,18 @@ To prove that predicted dynamics are strictly steered by ego-actions across 5 ev
 
 ## Interactive Inspection Cockpit (`app.py`)
 
-A standalone web application for model inspection:
-* **Camera Scrubber**: Browse front-camera video frames with nuScenes metadata and log-disjoint split indicators.
-* **Synchronized Telemetry**: Measures device-synchronized predictor latency using `torch.cuda.synchronize()` / `torch.mps.synchronize()`.
-* **2D PCA Manifold Projection**: Tracks predicted vs ground-truth latent trajectories in representation space.
-* **Security & Offline Hardening**: Binds strictly to `127.0.0.1`, validates against path traversal attacks, and includes system font fallbacks.
+A standalone, offline V2 trajectory replay using the cached 144-token inputs:
+* **Cache-only by default**: No nuScenes dataset is needed for cached-token predictions. Held-out labels are identified from the official validation scene list; other scenes are marked as split-unknown.
+* **Optional camera replay**: If nuScenes metadata and CAM_FRONT files are available locally, the app adds the image scrubber and train-only mean-path baseline.
+* **Physical BEV forecast**: Compare model top-1 and other modes with recorded future waypoints and a past-only constant-velocity baseline; the train-only mean-path baseline is added when camera replay data is present.
+* **Honest metrics**: Per-anchor ADE/FDE in meters and synchronized cached-token model-forward latency. Top-1 is selected by mode logits, never by ground truth.
+* **No encoder needed**: The replay loads cached past tokens and the V2 predictor checkpoint; it does not claim live-camera or closed-loop vehicle simulation.
 
-Launch the interface:
-```bash
-python app.py --port 8050
+Launch cache-only mode from the repo root:
+```powershell
+.\.venv\Scripts\python.exe .\app.py --port 8050
 ```
-Then navigate to `http://127.0.0.1:8050`.
+By default, the app reads the token cache and Candidate A checkpoint from `~/latentdrive-artifacts`. Override them with `LATENTDRIVE_TOKEN_CACHE` and `LATENTDRIVE_CHECKPOINT` if stored elsewhere. Set `LATENTDRIVE_DATA_ROOT` to a nuScenes root only to enable camera replay. The app binds to `127.0.0.1`.
 
 ---
 

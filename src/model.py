@@ -57,7 +57,6 @@ for _candidate in _VJEPA2_CANDIDATES:
         sys.path.insert(0, _candidate_abs)
         break
 
-from src.models.vision_transformer import VisionTransformer  # noqa: E402
 from src.config import TokenPredictorConfig, TrajectoryDecoderConfig, PredictorConfig  # noqa: E402
 
 
@@ -85,6 +84,16 @@ class VJEPAEncoder(nn.Module):
 
     def __init__(self, ckpt_path: str | None = None):
         super().__init__()
+
+        try:
+            from src.models.vision_transformer import VisionTransformer
+        except ModuleNotFoundError as exc:
+            if exc.name not in {"src.models", "src.models.vision_transformer"}:
+                raise
+            raise ModuleNotFoundError(
+                "V-JEPA 2 source is required to load the image encoder. "
+                "Set VJEPA2_ROOT to the official source checkout; cached-token inference does not need it."
+            ) from exc
 
         self.backbone = VisionTransformer(
             img_size=self.IMG_SIZE,
