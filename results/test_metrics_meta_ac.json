@@ -1,8 +1,8 @@
 {
   "model_type": "token_v2",
   "git_hash": "UNKNOWN_GIT_HASH",
-  "checkpoint_sha256": "5d63a7094db570b3bcc99c62c5b688fd826e76058118827a9430d18895b24691",
-  "epoch": 26,
+  "checkpoint_sha256": "795658c6ca7ab97865165e12f8f57aaa50c54d43a1df0756f611f1fc75187eb8",
+  "epoch": 13,
   "horizon_seconds": 1.5,
   "test_scenes": [
     "scene-0003",
@@ -55,6 +55,12 @@
     "scene-0344",
     "scene-0345",
     "scene-0346",
+    "scene-0519",
+    "scene-0520",
+    "scene-0521",
+    "scene-0522",
+    "scene-0523",
+    "scene-0524",
     "scene-0552",
     "scene-0553",
     "scene-0554",
@@ -80,114 +86,125 @@
     "scene-0635",
     "scene-0636",
     "scene-0637",
-    "scene-0638"
+    "scene-0638",
+    "scene-0770",
+    "scene-0771",
+    "scene-0775",
+    "scene-0777",
+    "scene-0778",
+    "scene-0780",
+    "scene-0781",
+    "scene-0782",
+    "scene-0783",
+    "scene-0784",
+    "scene-0794",
+    "scene-0795",
+    "scene-0796",
+    "scene-0797",
+    "scene-0798",
+    "scene-0799",
+    "scene-0800",
+    "scene-0802"
   ],
-  "n_test_pairs": 2270,
+  "n_test_pairs": 3000,
   "non_overlapping": false,
   "action_mode": "causal_past",
   "standardize_actions": true,
   "latent_token_metrics": {
     "predict_the_mean": {
-      "mse": 0.12232,
-      "smooth_l1": 0.057357,
+      "mse": 0.123744,
+      "smooth_l1": 0.057884,
       "r2": 0.0
     },
     "copy_the_past": {
-      "mse": 0.078089,
-      "smooth_l1": 0.036857,
-      "r2": 0.3616
+      "mse": 0.073991,
+      "smooth_l1": 0.034891,
+      "r2": 0.4021
     },
     "scalar_shrinkage": {
-      "mse": 0.065643,
-      "smooth_l1": 0.031415,
-      "r2": 0.4633,
-      "lambda": 0.6844
+      "mse": 0.06295,
+      "smooth_l1": 0.03011,
+      "r2": 0.4913,
+      "lambda": 0.6898
     },
     "linear_ridge_pooled": {
-      "mse": 0.012186,
-      "r2": 0.7291
+      "mse": 0.011364,
+      "r2": 0.7544
     },
     "predictor_pooled": {
-      "mse": 0.072108,
-      "r2": -0.6027
+      "mse": 0.058128,
+      "r2": -0.2562
     },
     "token_predictor_v2": {
-      "mse": 0.189916,
-      "smooth_l1": 0.075922,
-      "r2": -0.5526,
-      "cos_sim": 0.9097,
-      "r_delta": 1.32
+      "mse": 0.161173,
+      "smooth_l1": 0.066708,
+      "r2": -0.3025,
+      "cos_sim": 0.9231,
+      "r_delta": 1.17
     }
   },
   "trajectory_metrics_meters": {
     "static_car": {
-      "ade": 5.066,
-      "fde": 7.608
+      "ade": 5.125,
+      "fde": 7.696
     },
     "mean_trajectory": {
-      "ade": 2.872,
-      "fde": 4.325
+      "ade": 3.184,
+      "fde": 4.789
     },
     "constant_velocity_causal": {
-      "ade": 0.47,
-      "fde": 0.791
+      "ade": 0.428,
+      "fde": 0.719
     },
     "constant_velocity_oracle": {
-      "ade": 0.271,
-      "fde": 0.477
+      "ade": 0.247,
+      "fde": 0.436
     },
     "trajectory_decoder_top1": {
-      "ade": 1.193,
-      "fde": 1.857
+      "ade": 0.424,
+      "fde": 0.708
     },
     "trajectory_decoder_best_of_6": {
-      "ade": 0.41,
-      "fde": 0.637
+      "ade": 0.173,
+      "fde": 0.261
     }
   },
   "action_shuffle_check": {
-    "ade_shuffled": 2.113,
-    "fde_shuffled": 3.184,
-    "token_r2_shuffled": -0.6739,
-    "cos_sim_shuffled": 0.9015,
-    "ade_degradation": 0.919
+    "ade_shuffled": 0.466,
+    "fde_shuffled": 0.783,
+    "token_r2_shuffled": -0.38,
+    "cos_sim_shuffled": 0.9179,
+    "ade_degradation": 0.042
   },
   "velocity_probe": {
-    "speed_mse": 1.3928,
-    "speed_pearson_r": 0.9354,
-    "yaw_rate_mse": 0.001782,
-    "yaw_rate_pearson_r": 0.8842
+    "speed_mse": 1.9235,
+    "speed_pearson_r": 0.9388,
+    "yaw_rate_mse": 0.001889,
+    "yaw_rate_pearson_r": 0.8578
   },
   "confidence_intervals_95": {
     "ade_meters": {
-      "value": 1.193,
-      "low": 1.045,
-      "high": 1.353
+      "value": 0.424,
+      "low": 0.379,
+      "high": 0.468
     },
     "fde_meters": {
-      "value": 1.857,
-      "low": 1.624,
-      "high": 2.098
+      "value": 0.708,
+      "low": 0.628,
+      "high": 0.785
     },
     "speed_pearson_r": {
-      "value": 0.9354,
-      "low": 0.9145,
-      "high": 0.95
+      "value": 0.9388,
+      "low": 0.9231,
+      "high": 0.952
     },
     "yaw_rate_pearson_r": {
-      "value": 0.8842,
-      "low": 0.8448,
-      "high": 0.9175
+      "value": 0.8578,
+      "low": 0.8009,
+      "high": 0.9115
     },
-    "n_scenes": 76,
+    "n_scenes": 100,
     "n_boot": 1000
   },
-  "paired_comparison": {
-    "model_a_ade": 1.193,
-    "model_b_ade": 1.201,
-    "diff_a_minus_b": -0.007,
-    "diff_95ci_low": -0.082,
-    "diff_95ci_high": 0.072,
-    "statistically_significant": false
-  }
+  "paired_comparison": null
 }
