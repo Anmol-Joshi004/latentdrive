@@ -637,9 +637,11 @@ class TokenPredictor(nn.Module):
 # ---------------------------------------------------------------------------
 class MetaPredictorAC(nn.Module):
     """
-    Official Meta V-JEPA 2-AC Predictor adapted for Autonomous Driving.
+    Official Meta V-JEPA 2-AC Predictor adapted for Autonomous Driving (Candidate B).
+    Standard architecture: d=384, depth=6, heads=12 (12.2M predictor params; total 14.6M
+    params including multimodal trajectory decoder and velocity probe).
     Preserves:
-      - Block-causal attention masking
+      - Block-causal attention masking across temporal tubelets
       - Interleaved action and state tokens per temporal frame [B, T, 2 + H*W, D]
       - Layer depth weight rescaling
       - LayerNorm feature normalization

@@ -365,13 +365,14 @@ def compute_kinematic_anchors(
     num_steps: int = 3,
 ) -> torch.Tensor:
     """
-    Computes 6 physical bicycle kinematic anchor trajectories for multi-target distillation:
-      Mode 0: Straight Ahead     (v, 0.0)
-      Mode 1: Gentle Left        (v, +0.08 rad/s)
-      Mode 2: Sharp Left         (v, +0.18 rad/s)
-      Mode 3: Gentle Right       (v, -0.08 rad/s)
-      Mode 4: Sharp Right        (v, -0.18 rad/s)
-      Mode 5: Smooth Brake       (0.5 * v, 0.0)
+    Computes 6 kinematic anchor trajectories (constant turn-rate circular arcs with
+    speed scaling and yaw rate offsets) for multi-target trajectory distillation (Drive-JEPA):
+      Mode 0: Straight Ahead     (1.0 * v, 0.5 * yaw + 0.00 rad/s)
+      Mode 1: Gentle Left        (1.0 * v, 0.5 * yaw + 0.08 rad/s)
+      Mode 2: Sharp Left         (1.0 * v, 0.5 * yaw + 0.18 rad/s)
+      Mode 3: Gentle Right       (1.0 * v, 0.5 * yaw - 0.08 rad/s)
+      Mode 4: Sharp Right        (1.0 * v, 0.5 * yaw - 0.18 rad/s)
+      Mode 5: Smooth Brake       (0.5 * v, 0.5 * yaw + 0.00 rad/s)
     Args:
         speeds:    [B] forward speed v_x (m/s)
         yaw_rates: [B] yaw rate omega_z (rad/s)
