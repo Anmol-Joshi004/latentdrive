@@ -125,6 +125,7 @@ To prove that predicted dynamics are strictly steered by ego-actions across 5 ev
 ## Interactive Inspection Cockpit (`app.py`)
 
 A standalone, offline V2 trajectory replay using the cached 144-token inputs:
+* **Fresh setup**: See [setup.md](setup.md) for Windows, Linux, and macOS instructions to clone this branch, download authorized Hugging Face artifacts, and run cached replay or live MetaDrive.
 * **Cache-only by default**: No nuScenes dataset is needed for cached-token predictions. Held-out labels are identified from the official validation scene list; other scenes are marked as split-unknown.
 * **Optional camera replay**: If nuScenes metadata and CAM_FRONT files are available locally, the app adds the image scrubber and train-only mean-path baseline. `LATENTDRIVE_NUSCENES_VERSION` can select a smaller metadata version such as `v1.0-mini` independently of the token-cache version; only scenes and timestamps shared with the cache appear.
 * **Physical BEV forecast**: Compare model top-1 and other modes with recorded future waypoints and a past-only constant-velocity baseline; the train-only mean-path baseline is added when camera replay data is present.
