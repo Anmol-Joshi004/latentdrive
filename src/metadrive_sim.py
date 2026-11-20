@@ -35,6 +35,9 @@ def validate_scene_payload(payload: Any) -> tuple[int, float]:
     duration = float(duration)
     if not math.isfinite(duration) or not 10 <= duration <= 600:
         raise ValueError("Scene duration must be between 10 and 600 seconds.")
+    pedestrians_enabled = payload.get("pedestrians_enabled", True)
+    if not isinstance(pedestrians_enabled, bool):
+        raise ValueError("Pedestrian crossings must be enabled or disabled with a boolean.")
 
     return seed, duration
 
@@ -167,6 +170,7 @@ class MetaDriveSimulator:
 
     def start(self, payload: Any) -> dict:
         seed, duration = validate_scene_payload(payload)
+        pedestrians_enabled = payload.get("pedestrians_enabled", True)
         with self._lock:
             if self._state in {"starting", "running", "stopping"}:
                 raise MetaDriveSimulationError("A MetaDrive scene is already active.")
@@ -193,7 +197,7 @@ class MetaDriveSimulator:
             self._error = None
             self._worker = threading.Thread(
                 target=self._run,
-                args=(seed, duration),
+                args=(seed, duration, pedestrians_enabled),
                 name="metadrive-closed-loop",
                 daemon=True,
             )
@@ -209,7 +213,7 @@ class MetaDriveSimulator:
             self._stop_event.set()
         return self.status()
 
-    def _run(self, seed: int, duration_seconds: float) -> None:
+    def _run(self, seed: int, duration_seconds: float, pedestrians_enabled: bool) -> None:
         env = None
         panda_task_module = None
         panda_signal = None
@@ -219,6 +223,12 @@ class MetaDriveSimulator:
             try:
                 metadrive = importlib.import_module("metadrive")
                 rgb_camera = importlib.import_module("metadrive.component.sensors.rgb_camera").RGBCamera
+                pedestrian_class = (
+                    importlib.import_module(
+                        "metadrive.component.traffic_participants.pedestrian"
+                    ).Pedestrian
+                    if pedestrians_enabled else None
+                )
             except ModuleNotFoundError as exc:
                 if exc.name == "metadrive":
                     raise MetaDriveSimulationError(
@@ -233,10 +243,12 @@ class MetaDriveSimulator:
             panda_task_module.signal = None
             env = metadrive.MetaDriveEnv(
                 config={
-                    "map": 4,
+                    "map": 7,
                     "num_scenarios": 1,
                     "start_seed": seed,
-                    "traffic_density": 0.0,
+                    "traffic_density": 0.08,
+                    "traffic_mode": "trigger",
+                    "accident_prob": 0.25,
                     "use_render": True,
                     "image_observation": True,
                     "image_on_cuda": False,
@@ -269,6 +281,17 @@ class MetaDriveSimulator:
                 (camera_frame.copy() for _ in range(8)),
                 maxlen=8,
             )
+            crossing_rng = np.random.default_rng(seed)
+            active_crossing = (
+                self._spawn_pedestrian_crossing(
+                    env,
+                    vehicle,
+                    pedestrian_class,
+                    crossing_rng,
+                )
+                if pedestrians_enabled else None
+            )
+            next_crossing_step = 150
             previous_heading = float(vehicle.heading_theta)
             previous_sample_position = np.asarray(vehicle.position, dtype=np.float64).copy()
             previous_sample_heading = previous_heading
@@ -294,6 +317,17 @@ class MetaDriveSimulator:
                 if self._stop_event.is_set():
                     finished_reason = "stopped_by_user"
                     break
+
+                if pedestrians_enabled and active_crossing is None and step_index >= next_crossing_step:
+                    active_crossing = self._spawn_pedestrian_crossing(
+                        env,
+                        vehicle,
+                        pedestrian_class,
+                        crossing_rng,
+                    )
+                    if active_crossing is not None:
+                        active_crossing["spawn_step"] = step_index
+                    next_crossing_step = step_index + (50 if active_crossing is None else 150)
 
                 step_started = time.monotonic()
                 if step_index > 0 and step_index % self.CAMERA_SAMPLE_INTERVAL_STEPS == 0:
@@ -334,6 +368,16 @@ class MetaDriveSimulator:
                     target_speed_mps,
                 )
                 observation, _, terminated, truncated, info = env.step(action)
+                if active_crossing is not None:
+                    pedestrian = active_crossing["pedestrian"]
+                    lane = active_crossing["lane"]
+                    _, lateral = lane.local_coordinates(pedestrian.position)
+                    crossed = abs(lateral - active_crossing["target_lateral"]) <= 0.2
+                    timed_out = step_index - active_crossing["spawn_step"] >= 100
+                    if crossed or timed_out:
+                        env.engine.clear_objects([pedestrian.id])
+                        active_crossing = None
+                        next_crossing_step = step_index + 100
                 next_heading = float(vehicle.heading_theta)
                 yaw_rate_rad_s = (
                     (next_heading - previous_heading + math.pi) % (2 * math.pi) - math.pi
@@ -392,6 +436,51 @@ class MetaDriveSimulator:
                     else:
                         self._state = "complete"
                         self._finished_reason = finished_reason
+
+    @staticmethod
+    def _spawn_pedestrian_crossing(
+        env: Any,
+        vehicle: Any,
+        pedestrian_class: Any,
+        rng: np.random.Generator,
+    ) -> dict[str, Any] | None:
+        lane = vehicle.lane
+        if lane is None:
+            return None
+
+        longitudinal, _ = lane.local_coordinates(vehicle.position)
+        crossing_longitudinal = min(float(longitudinal) + 18.0, lane.length - 2.0)
+        if crossing_longitudinal - float(longitudinal) < 6.0:
+            return None
+
+        start_side = -1.0 if rng.integers(0, 2) == 0 else 1.0
+        start_lateral = start_side * lane.width * 0.42
+        target_lateral = -start_lateral
+        start_position = np.asarray(
+            lane.position(crossing_longitudinal, start_lateral),
+            dtype=np.float64,
+        )[:2]
+        end_position = np.asarray(
+            lane.position(crossing_longitudinal, target_lateral),
+            dtype=np.float64,
+        )[:2]
+        direction = end_position - start_position
+        heading = math.atan2(direction[1], direction[0])
+        pedestrian = env.engine.spawn_object(
+            pedestrian_class,
+            position=start_position.tolist(),
+            heading_theta=heading,
+            random_seed=int(rng.integers(0, 2**31 - 1)),
+        )
+        if pedestrian is None:
+            raise MetaDriveSimulationError("MetaDrive failed to spawn a pedestrian at the crossing.")
+        pedestrian.set_velocity(direction.tolist(), value=1.0, in_local_frame=False)
+        return {
+            "pedestrian": pedestrian,
+            "lane": lane,
+            "target_lateral": target_lateral,
+            "spawn_step": 0,
+        }
 
     @staticmethod
     def _observation_rgb(observation: Any) -> np.ndarray:

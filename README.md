@@ -148,7 +148,7 @@ The provided 680-scene cache overlaps with 6 of nuScenes mini's 10 scenes, so on
 
 ### Optional MetaDrive generated-scene rollout
 
-MetaDrive generates a road scene with an RGB front camera. The app feeds each rolling eight-frame camera clip through the same pretrained V-JEPA encoder used to create the training tokens, sampling frames every 0.5 simulated seconds. It predicts a 1.5-second path and replans every 1.0 simulated second. A separate waypoint tracker converts each forecast into steering and throttle/brake commands; the scene continues until the episode ends, its duration limit is reached, or you stop it.
+MetaDrive generates a seeded, seven-block road network with randomized turns/intersections, moderate traffic, occasional construction/accident obstacles, and optional pedestrians that cross the ego lane. The app feeds each rolling eight-frame camera clip through the same pretrained V-JEPA encoder used to create the training tokens, sampling frames every 0.5 simulated seconds. It predicts a 1.5-second path and replans every 1.0 simulated second. A separate waypoint tracker converts each forecast into steering and throttle/brake commands; the scene continues until the episode ends, its duration limit is reached, or you stop it. Use **RANDOM SCENE** to generate another seed/layout.
 
 The encoder checkpoint defaults to `~/latentdrive-artifacts/checkpoints/vjepa2_1_vitb_dist_vitG_384.pt`. Set `LATENTDRIVE_ENCODER_CHECKPOINT` if it is stored elsewhere. The official V-JEPA source checkout must also be available through `VJEPA2_ROOT` or the repository's existing `vjepa2_official` location.
 

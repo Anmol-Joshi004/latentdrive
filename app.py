@@ -787,7 +787,7 @@ HTML_PAGE = """<!DOCTYPE html>
           </div>
           <span id="metadrive-status" class="text-[11px] px-2 py-0.5 rounded-full bg-slate-800 text-slate-400 border border-slate-700 font-semibold uppercase">IDLE</span>
         </div>
-        <p class="mt-2 text-[11px] text-slate-500">The generated front-camera feed is encoded by V-JEPA; LatentDrive replans from the latest eight frames while the vehicle follows each new forecast.</p>
+        <p class="mt-2 text-[11px] text-slate-500">Randomized multi-block roads can include intersections, traffic, roadwork, and a pedestrian crossing. V-JEPA replans from the generated front-camera feed while the vehicle follows each new forecast.</p>
         <div class="mt-3 flex flex-wrap items-end gap-3">
           <label class="text-[10px] uppercase tracking-wider text-slate-500 mono">
             Scene seed
@@ -801,6 +801,10 @@ HTML_PAGE = """<!DOCTYPE html>
               <option value="300">300 seconds</option>
               <option value="600">600 seconds</option>
             </select>
+          </label>
+          <label class="flex items-center gap-2 pb-2 text-[10px] uppercase tracking-wider text-slate-500 mono">
+            <input id="metadrive-pedestrians" type="checkbox" checked class="accent-cyan-400">
+            Pedestrian crossings
           </label>
           <div class="flex gap-2">
             <button id="btn-metadrive-random-seed" class="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold">RANDOM SCENE</button>
@@ -1098,6 +1102,7 @@ HTML_PAGE = """<!DOCTYPE html>
       document.getElementById('btn-metadrive-random-seed').disabled = Boolean(status.active);
       document.getElementById('metadrive-seed').disabled = Boolean(status.active);
       document.getElementById('metadrive-duration').disabled = Boolean(status.active);
+      document.getElementById('metadrive-pedestrians').disabled = Boolean(status.active);
       document.getElementById('scene-select').disabled = Boolean(status.active);
       document.getElementById('frame-slider').disabled =
         Boolean(status.active) || validAnchorFrames.length === 0;
@@ -1124,7 +1129,8 @@ HTML_PAGE = """<!DOCTYPE html>
           headers: {'Content-Type': 'application/json'},
           body: JSON.stringify({
             seed: Number(document.getElementById('metadrive-seed').value),
-            duration_seconds: Number(document.getElementById('metadrive-duration').value)
+            duration_seconds: Number(document.getElementById('metadrive-duration').value),
+            pedestrians_enabled: document.getElementById('metadrive-pedestrians').checked
           })
         });
         updateMetaDriveStatus(result.simulation);

@@ -21,6 +21,7 @@ class MetaDriveSimulationTests(unittest.TestCase):
             {"seed": 1, "duration_seconds": float("nan")},
             {"seed": 1_000_001, "duration_seconds": 60},
             {"seed": 1, "duration_seconds": 9},
+            {"seed": 1, "duration_seconds": 60, "pedestrians_enabled": "yes"},
         ):
             with self.subTest(payload=payload), self.assertRaises(ValueError):
                 validate_scene_payload(payload)
@@ -42,16 +43,54 @@ class MetaDriveSimulationTests(unittest.TestCase):
         self.assertLess(right_turn[0], 0.0)
 
     def test_live_rollout_replans_from_camera_frames_until_scene_ends(self):
+        class FakeLane:
+            width = 3.5
+            length = 60.0
+
+            @staticmethod
+            def local_coordinates(position):
+                return float(position[0]), float(position[1])
+
+            @staticmethod
+            def position(longitudinal, lateral):
+                return np.asarray([longitudinal, lateral, 0.0])
+
+        class FakePedestrian:
+            def __init__(self, position, heading_theta, random_seed):
+                self.position = np.asarray(position)
+                self.heading_theta = heading_theta
+                self.random_seed = random_seed
+                self.id = "fake-pedestrian"
+                self.velocity = None
+
+            def set_velocity(self, direction, value, in_local_frame):
+                self.velocity = (direction, value, in_local_frame)
+
+        class FakeEngine:
+            def __init__(self):
+                self.spawned = []
+                self.cleared = []
+
+            def spawn_object(self, object_class, **kwargs):
+                pedestrian = object_class(**kwargs)
+                self.spawned.append(pedestrian)
+                return pedestrian
+
+            def clear_objects(self, object_ids):
+                self.cleared.extend(object_ids)
+
         class FakeVehicle:
             def __init__(self):
                 self.position = np.asarray([0.0, 0.0])
                 self.heading_theta = 0.0
                 self.speed = 0.0
+                self.lane = FakeLane()
 
         class FakeEnvironment:
             def __init__(self, config):
                 self.config = config
                 self.agent = FakeVehicle()
+                self.engine = FakeEngine()
                 self.steps = 0
                 self.actions = []
                 self.closed = False
@@ -107,6 +146,8 @@ class MetaDriveSimulationTests(unittest.TestCase):
                 return SimpleNamespace(MetaDriveEnv=make_environment)
             if module_name == "metadrive.component.sensors.rgb_camera":
                 return SimpleNamespace(RGBCamera=object)
+            if module_name == "metadrive.component.traffic_participants.pedestrian":
+                return SimpleNamespace(Pedestrian=FakePedestrian)
             if module_name == "direct.task.Task":
                 return panda_task_module
             raise AssertionError(f"Unexpected import: {module_name}")
@@ -135,6 +176,11 @@ class MetaDriveSimulationTests(unittest.TestCase):
         self.assertTrue(np.all(prediction_frames[1][-1] == 10))
         self.assertTrue(environments[0].config["image_observation"])
         self.assertTrue(environments[0].config["use_render"])
+        self.assertEqual(environments[0].config["map"], 7)
+        self.assertEqual(environments[0].config["traffic_density"], 0.08)
+        self.assertEqual(environments[0].config["accident_prob"], 0.25)
+        self.assertEqual(len(environments[0].engine.spawned), 1)
+        self.assertEqual(environments[0].engine.spawned[0].velocity[1:], (1.0, False))
         self.assertTrue(environments[0].closed)
         self.assertTrue(environments[0].actions)
         self.assertTrue(simulator.latest_frame().startswith(b"\xff\xd8"))
