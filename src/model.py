@@ -215,7 +215,7 @@ class VJEPAEncoder(nn.Module):
                        a dict with key 'encoder' or 'model'.
         """
         print(f"[VJEPAEncoder] Loading pretrained weights from: {ckpt_path}")
-        raw = torch.load(ckpt_path, map_location="cpu")
+        raw = torch.load(ckpt_path, map_location="cpu", mmap=True, weights_only=False)
 
         # Handle various checkpoint formats
         if isinstance(raw, dict):

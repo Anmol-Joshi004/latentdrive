@@ -1,13 +1,15 @@
-"""Offline V2 trajectory replay using cached tokens, with optional camera replay."""
+"""V2 offline replay and live MetaDrive closed-loop trajectory demonstration."""
 
 import os
 import sys
 import json
 import bisect
+import threading
 import time
 import urllib.parse
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 
@@ -19,7 +21,12 @@ sys.path.insert(0, _PROJECT_ROOT)
 
 from src.splits import get_splits, nusc_splits
 from src.dataset import NuScenesLatentDataset
-from src.model import load_token_world_model
+from src.model import VJEPAEncoder, load_token_world_model
+from src.metadrive_sim import (
+    MetaDriveSimulationError,
+    MetaDriveSimulator,
+    validate_scene_payload,
+)
 from src.metrics import constant_velocity_trajectory
 from src.common import get_device
 
@@ -36,11 +43,22 @@ if not os.path.isfile(_DEFAULT_CHECKPOINT):
         _PROJECT_ROOT, "results", "checkpoints", "best_model_custom_ac_v3_residual_anchor.pt"
     )
 
+_DEFAULT_ENCODER_CHECKPOINT = os.path.join(
+    _ARTIFACT_ROOT, "checkpoints", "vjepa2_1_vitb_dist_vitG_384.pt"
+)
+if not os.path.isfile(_DEFAULT_ENCODER_CHECKPOINT):
+    _DEFAULT_ENCODER_CHECKPOINT = os.path.join(
+        _PROJECT_ROOT, "checkpoints", "vjepa2_1_vitb_dist_vitG_384.pt"
+    )
+
 DATA_ROOT = os.environ.get(
     "LATENTDRIVE_DATA_ROOT", os.path.join(_PROJECT_ROOT, "data", "nuscenes")
 )
 CACHE_PATH = os.environ.get("LATENTDRIVE_TOKEN_CACHE", _DEFAULT_CACHE)
 CKPT_PATH = os.environ.get("LATENTDRIVE_CHECKPOINT", _DEFAULT_CHECKPOINT)
+ENCODER_CHECKPOINT_PATH = os.environ.get(
+    "LATENTDRIVE_ENCODER_CHECKPOINT", _DEFAULT_ENCODER_CHECKPOINT
+)
 VERSION = os.environ.get("LATENTDRIVE_NUSCENES_VERSION", "v1.0-trainval")
 
 # Global loaded assets
@@ -59,6 +77,11 @@ DATA_MODE = "cache_only"
 TRAIN_MEAN_WAYPOINTS = None
 CLIP_LEN = 8
 CKPT_INFO = {}
+METADRIVE_SIMULATOR = None
+METADRIVE_SIMULATOR_LOCK = threading.Lock()
+LIVE_ENCODER = None
+LIVE_ENCODER_LOCK = threading.Lock()
+MODEL_INFERENCE_LOCK = threading.Lock()
 
 
 def device_sync():
@@ -66,6 +89,85 @@ def device_sync():
         torch.cuda.synchronize()
     elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
         torch.mps.synchronize()
+
+
+def _get_live_encoder():
+    global LIVE_ENCODER
+    with LIVE_ENCODER_LOCK:
+        if LIVE_ENCODER is None:
+            if not os.path.isfile(ENCODER_CHECKPOINT_PATH):
+                raise FileNotFoundError(
+                    "The V-JEPA encoder checkpoint is missing. Set "
+                    "LATENTDRIVE_ENCODER_CHECKPOINT to vjepa2_1_vitb_dist_vitG_384.pt."
+                )
+            LIVE_ENCODER = VJEPAEncoder(ckpt_path=ENCODER_CHECKPOINT_PATH).to(DEVICE)
+            LIVE_ENCODER.eval()
+        return LIVE_ENCODER
+
+
+def _predict_metadrive_trajectory(
+    camera_frames: list[np.ndarray],
+    speed_mps: float,
+    yaw_rate_rad_s: float,
+) -> dict:
+    if MODEL is None or PREDICTOR_CONFIG is None:
+        raise RuntimeError("The trajectory predictor has not been initialized.")
+    if len(camera_frames) != 8:
+        raise ValueError(f"V-JEPA expects eight recent camera frames, got {len(camera_frames)}.")
+
+    frames = np.stack(camera_frames, axis=0)
+    if frames.shape != (8, 384, 384, 3) or frames.dtype != np.uint8:
+        raise ValueError(f"Expected eight 384x384 RGB frames, got {frames.shape} {frames.dtype}.")
+
+    with MODEL_INFERENCE_LOCK:
+        encoder = _get_live_encoder()
+        device_sync()
+        inference_started = time.perf_counter()
+        clip = torch.from_numpy(frames).to(DEVICE, dtype=torch.float32)
+        clip = clip.permute(0, 3, 1, 2).div_(255.0)
+        mean = clip.new_tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1)
+        std = clip.new_tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1)
+        clip = ((clip - mean) / std).unsqueeze(0)
+
+        speed = torch.tensor([speed_mps], dtype=torch.float32, device=DEVICE)
+        yaw_rate = torch.tensor([yaw_rate_rad_s], dtype=torch.float32, device=DEVICE)
+        actions = None
+        if getattr(PREDICTOR_CONFIG, "use_action_cond", True):
+            actions = torch.stack((speed, yaw_rate), dim=-1)
+            if getattr(PREDICTOR_CONFIG, "standardize_actions", True):
+                if not ACTION_STATS:
+                    raise RuntimeError("The action-conditioned checkpoint has no action normalization stats.")
+                actions[:, 0] = (
+                    actions[:, 0] - float(ACTION_STATS["spd_mean"])
+                ) / float(ACTION_STATS["spd_std"])
+                actions[:, 1] = (
+                    actions[:, 1] - float(ACTION_STATS["yaw_mean"])
+                ) / float(ACTION_STATS["yaw_std"])
+
+        with torch.inference_mode():
+            tokens_past, _ = encoder.forward_tokens(clip, pool_spatial=True)
+            cv_prior = constant_velocity_trajectory(
+                speed,
+                yaw_rate,
+                dt=MetaDriveSimulator.TRAJECTORY_WAYPOINT_INTERVAL_SECONDS,
+                num_steps=3,
+            )
+            _, candidate_paths, _, mode_logits = MODEL.forward_from_tokens(
+                tokens_past.float(),
+                actions=actions,
+                return_all_modes=True,
+                cv_prior=cv_prior,
+            )
+        device_sync()
+        probabilities = F.softmax(mode_logits[0], dim=-1)
+        selected_mode = int(mode_logits[0].argmax().item())
+        return {
+            "predicted_path": candidate_paths[0, selected_mode].detach().cpu().tolist(),
+            "selected_mode": selected_mode,
+            "num_modes": int(candidate_paths.shape[1]),
+            "selected_mode_probability": float(probabilities[selected_mode].item()),
+            "inference_latency_ms": (time.perf_counter() - inference_started) * 1000.0,
+        }
 
 
 def init_engine():
@@ -102,6 +204,7 @@ def init_engine():
         )
     CLIP_LEN = int(CACHE_DATA.get("clip_len", CLIP_LEN))
     cache_version = CACHE_DATA.get("version", VERSION)
+    dataset_version = os.environ.get("LATENTDRIVE_NUSCENES_VERSION") or cache_version
 
     rows_by_scene = {}
     for row_idx, scene_name in enumerate(CACHE_DATA["scene_names"]):
@@ -144,16 +247,16 @@ def init_engine():
         "model_type": getattr(PREDICTOR_CONFIG, "predictor_type", "custom_ac"),
     }
 
-    metadata_root = os.path.join(DATA_ROOT, cache_version)
+    metadata_root = os.path.join(DATA_ROOT, dataset_version)
     if os.path.isfile(os.path.join(metadata_root, "scene.json")):
         DATASET = NuScenesLatentDataset(
             dataroot=DATA_ROOT,
-            version=cache_version,
+            version=dataset_version,
             clip_len=CLIP_LEN,
             step=1,
             verbose=False,
         )
-        SPLIT_INFO = get_splits(DATASET.nusc, cache_version, data_root=DATA_ROOT)
+        SPLIT_INFO = get_splits(DATASET.nusc, dataset_version, data_root=DATA_ROOT)
 
         scene_timestamps = {}
         for row_idx, (scene_name, timestamp) in enumerate(
@@ -206,7 +309,7 @@ def init_engine():
     MODEL.eval()
     print(f"  Device           : {DEVICE}")
     print(f"  Replay mode      : {DATA_MODE}")
-    print(f"  Dataset version  : {cache_version}")
+    print(f"  Dataset version  : {dataset_version}")
     print(f"  Cache samples    : {n_samples}")
     print(f"  Cache scenes     : {len(CACHE_SCENE_NAMES)}")
     print(f"  Checkpoint       : {CKPT_PATH} (epoch {CKPT_INFO['epoch']})")
@@ -240,6 +343,16 @@ class LatentCockpitHandler(BaseHTTPRequestHandler):
                 "prediction_horizon_seconds": float(CACHE_DATA.get("horizon_s", 1.5)),
                 "cache_samples": len(CACHE_DATA["scene_names"]),
             })
+        elif path == "/api/metadrive/status":
+            self._serve_json(
+                METADRIVE_SIMULATOR.status()
+                if METADRIVE_SIMULATOR is not None
+                else MetaDriveSimulator.initial_status()
+            )
+        elif path == "/api/metadrive/frame.jpg":
+            self._serve_metadrive_frame()
+        elif path == "/api/metadrive/camera.jpg":
+            self._serve_metadrive_camera_frame()
         elif path == "/api/scenes":
             self._serve_scenes()
         elif path.startswith("/api/scene/"):
@@ -266,7 +379,20 @@ class LatentCockpitHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
-        if parsed.path == "/api/simulate":
+        path = parsed.path
+        if path == "/api/metadrive/stop":
+            try:
+                content_length = int(self.headers.get("Content-Length", 0))
+            except ValueError:
+                self.send_error(400, "Invalid Content-Length")
+                return
+            if content_length > 4096:
+                self.send_error(413, "Payload Too Large")
+                return
+            if content_length:
+                self.rfile.read(content_length)
+            req = {}
+        elif path in {"/api/simulate", "/api/metadrive/start"}:
             try:
                 content_length = int(self.headers.get("Content-Length", 0))
             except ValueError:
@@ -286,9 +412,16 @@ class LatentCockpitHandler(BaseHTTPRequestHandler):
             if not isinstance(req, dict):
                 self.send_error(400, "Request body must be a JSON object")
                 return
-            self._handle_simulate(req)
         else:
             self.send_error(404, "Not Found")
+            return
+
+        if path == "/api/simulate":
+            self._handle_simulate(req)
+        elif path == "/api/metadrive/start":
+            self._handle_metadrive_start(req)
+        else:
+            self._handle_metadrive_stop()
 
     # -----------------------------------------------------------------------
     # Endpoints logic
@@ -430,7 +563,7 @@ class LatentCockpitHandler(BaseHTTPRequestHandler):
         tokens_past = CACHE_DATA["tokens_past"][row_idx:row_idx + 1].to(DEVICE).float()
         device_sync()
         t_infer_start = time.perf_counter()
-        with torch.no_grad():
+        with MODEL_INFERENCE_LOCK, torch.no_grad():
             _, candidate_paths, _, mode_logits = MODEL.forward_from_tokens(
                 tokens_past,
                 actions=actions,
@@ -481,13 +614,66 @@ class LatentCockpitHandler(BaseHTTPRequestHandler):
             "num_modes": int(candidate_paths.shape[0]),
         })
 
+    def _handle_metadrive_start(self, req: dict):
+        global METADRIVE_SIMULATOR
+        try:
+            validate_scene_payload(req)
+            with METADRIVE_SIMULATOR_LOCK:
+                if METADRIVE_SIMULATOR is None:
+                    METADRIVE_SIMULATOR = MetaDriveSimulator(_predict_metadrive_trajectory)
+                status = METADRIVE_SIMULATOR.start(req)
+            self._serve_json({"status": "starting", "simulation": status})
+        except (MetaDriveSimulationError, ValueError) as exc:
+            self._serve_json({"status": "error", "error": str(exc)}, status_code=400)
+
+    def _handle_metadrive_stop(self):
+        if METADRIVE_SIMULATOR is None:
+            self._serve_json({"status": "stopped"})
+            return
+        try:
+            with METADRIVE_SIMULATOR_LOCK:
+                status = METADRIVE_SIMULATOR.stop()
+            self._serve_json({"status": "stopped", "simulation": status})
+        except MetaDriveSimulationError as exc:
+            self._serve_json({"status": "error", "error": str(exc)}, status_code=500)
+
     # -----------------------------------------------------------------------
     # Low-level helpers
     # -----------------------------------------------------------------------
 
-    def _serve_json(self, data):
-        body = json.dumps(data).encode("utf-8")
+    def _serve_metadrive_frame(self):
+        if METADRIVE_SIMULATOR is None:
+            self.send_error(503, "MetaDrive simulation has not been started")
+            return
+        frame = METADRIVE_SIMULATOR.latest_frame()
+        if frame is None:
+            self.send_error(503, "MetaDrive scene frame is not ready")
+            return
         self.send_response(200)
+        self.send_header("Content-Type", "image/jpeg")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(frame)))
+        self.end_headers()
+        self.wfile.write(frame)
+
+    def _serve_metadrive_camera_frame(self):
+        if METADRIVE_SIMULATOR is None:
+            self.send_error(503, "MetaDrive simulation has not been started")
+            return
+        frame = METADRIVE_SIMULATOR.latest_camera_frame()
+        if frame is None:
+            self.send_error(503, "MetaDrive camera frame is not ready")
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "image/jpeg")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(frame)))
+        self.end_headers()
+        self.wfile.write(frame)
+
+    def _serve_json(self, data, status_code: int = 200):
+        body = json.dumps(data).encode("utf-8")
+        self.send_response(status_code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -548,7 +734,7 @@ HTML_PAGE = """<!DOCTYPE html>
         <span class="font-bold text-lg tracking-wider text-white mono">LATENT<span class="text-cyan-400">DRIVE</span></span>
       </div>
       <span class="text-xs px-2.5 py-1 rounded-full bg-cyan-950/80 text-cyan-300 border border-cyan-800/60 font-semibold tracking-wide uppercase">
-        V2 Action-Conditioned Trajectory Replay
+        V2 Action-Conditioned Predictor + Live MetaDrive Closed Loop
       </span>
       <span id="top-mode" class="text-xs px-2 py-0.5 rounded bg-slate-800 text-slate-400 mono">Cached-token replay</span>
     </div>
@@ -577,7 +763,7 @@ HTML_PAGE = """<!DOCTYPE html>
     <section class="col-span-12 lg:col-span-5 flex flex-col gap-5">
 
       <!-- Scene Controller -->
-      <div class="bg-slate-900/90 border border-slate-800 rounded-2xl p-5 shadow-xl">
+      <div id="scene-controller" class="bg-slate-900/90 border border-slate-800 rounded-2xl p-5 shadow-xl">
         <div class="flex items-center justify-between mb-3">
           <h2 class="text-sm font-semibold tracking-wide text-slate-300 uppercase mono flex items-center gap-2">
             <svg class="w-4 h-4 text-cyan-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 20l-5.447-2.724A1 1 0 013 16.382V5.618a1 1 0 011.447-.894L9 7m0 13l6-3m-6 3V7m6 10l4.553 2.276A1 1 0 0021 18.382V7.618a1 1 0 00-.553-.894L15 4m0 13V4m0 0L9 7"/></svg>
@@ -593,8 +779,61 @@ HTML_PAGE = """<!DOCTYPE html>
         <p id="scene-desc" class="text-xs text-slate-400 mt-2.5 leading-relaxed"></p>
       </div>
 
+      <div id="metadrive-panel" class="bg-slate-900/90 border border-slate-800 rounded-2xl p-5 shadow-xl">
+        <div class="flex items-center justify-between gap-3">
+          <div class="flex items-center gap-2">
+            <span class="h-2 w-2 rounded-full bg-cyan-400"></span>
+            <h2 class="text-xs font-bold uppercase tracking-wider text-slate-300 mono">Live closed-loop MetaDrive</h2>
+          </div>
+          <span id="metadrive-status" class="text-[11px] px-2 py-0.5 rounded-full bg-slate-800 text-slate-400 border border-slate-700 font-semibold uppercase">IDLE</span>
+        </div>
+        <p class="mt-2 text-[11px] text-slate-500">The generated front-camera feed is encoded by V-JEPA; LatentDrive replans from the latest eight frames while the vehicle follows each new forecast.</p>
+        <div class="mt-3 flex flex-wrap items-end gap-3">
+          <label class="text-[10px] uppercase tracking-wider text-slate-500 mono">
+            Scene seed
+            <input id="metadrive-seed" type="number" min="0" max="1000000" value="0" class="mt-1 block w-28 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-slate-200">
+          </label>
+          <label class="text-[10px] uppercase tracking-wider text-slate-500 mono">
+            Max scene time
+            <select id="metadrive-duration" class="mt-1 block rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-slate-200">
+              <option value="60">60 seconds</option>
+              <option value="120" selected>120 seconds</option>
+              <option value="300">300 seconds</option>
+              <option value="600">600 seconds</option>
+            </select>
+          </label>
+          <div class="flex gap-2">
+            <button id="btn-metadrive-random-seed" class="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold">RANDOM SCENE</button>
+            <button id="btn-metadrive-start" class="px-3 py-2 rounded-lg bg-cyan-400 hover:bg-cyan-300 text-slate-950 text-xs font-bold disabled:opacity-40 disabled:cursor-not-allowed">START LIVE DRIVE</button>
+            <button id="btn-metadrive-stop" class="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold" disabled>STOP</button>
+          </div>
+        </div>
+        <div class="mt-3 flex flex-wrap items-center justify-between gap-2">
+          <p id="metadrive-telemetry" class="text-[11px] text-slate-500 mono">Ready // start a generated scene to begin live prediction</p>
+          <p id="metadrive-prediction" class="text-[11px] text-cyan-300 mono">No simulator prediction yet</p>
+        </div>
+        <div class="mt-4 grid grid-cols-1 gap-3 xl:grid-cols-2">
+          <div class="relative aspect-[16/9] w-full bg-slate-950 rounded-xl overflow-hidden border border-slate-800/80">
+            <img id="metadrive-frame" src="" alt="MetaDrive generated top-down scene" class="hidden w-full h-full object-contain">
+            <div id="metadrive-placeholder" class="absolute inset-0 flex items-center justify-center text-xs text-slate-500 mono">
+              Start a generated scene to begin closed-loop prediction and control.
+            </div>
+            <div class="absolute top-3 left-3 bg-slate-950/80 px-2.5 py-1 rounded text-[11px] mono text-cyan-300 border border-slate-700">GENERATED SCENE // TOP-DOWN</div>
+          </div>
+          <div class="relative aspect-[16/9] w-full bg-slate-950 rounded-xl overflow-hidden border border-slate-800/80">
+            <img id="metadrive-camera-frame" src="" alt="Live MetaDrive camera observation used by V-JEPA" class="hidden w-full h-full object-contain">
+            <div id="metadrive-camera-placeholder" class="absolute inset-0 flex items-center justify-center text-xs text-slate-500 mono">
+              Live front-camera input to V-JEPA will appear here.
+            </div>
+            <div class="absolute top-3 left-3 bg-slate-950/80 px-2.5 py-1 rounded text-[11px] mono text-emerald-300 border border-slate-700">V-JEPA INPUT // FRONT CAMERA</div>
+          </div>
+        </div>
+        <p id="metadrive-error" class="hidden mt-3 rounded-lg border border-rose-800 bg-rose-950/60 px-3 py-2 text-xs text-rose-300"></p>
+        <p class="mt-3 text-[10px] text-slate-600">A new 1.5-second trajectory is predicted every 1.0 simulated second from live simulator images and measured ego motion. The waypoint tracker applies steering/throttle; this model is not a collision-avoidance policy.</p>
+      </div>
+
       <!-- Recorded front-camera replay -->
-      <div class="bg-slate-900/90 border border-slate-800 rounded-2xl p-5 shadow-xl flex-1 flex flex-col">
+      <div id="recorded-camera-panel" class="bg-slate-900/90 border border-slate-800 rounded-2xl p-5 shadow-xl flex-1 flex flex-col">
         <div class="flex items-center justify-between mb-3">
           <div class="flex items-center gap-2">
             <span class="h-2 w-2 rounded-full bg-cyan-400"></span>
@@ -687,7 +926,7 @@ HTML_PAGE = """<!DOCTYPE html>
           <div class="flex flex-wrap justify-end gap-x-3 gap-y-1 text-[10px] mono">
             <span class="text-rose-400">Top-1</span>
             <span class="text-sky-400">Other modes</span>
-            <span class="text-emerald-400">Recorded future</span>
+            <span id="recorded-future-legend" class="text-emerald-400">Recorded future</span>
             <span class="text-amber-300">Constant velocity</span>
             <span id="mean-legend" class="text-slate-400">Train mean</span>
           </div>
@@ -697,7 +936,7 @@ HTML_PAGE = """<!DOCTYPE html>
           <canvas id="trajectory-canvas" width="800" height="420" class="w-full h-full"></canvas>
           <div id="canvas-overlay" class="absolute inset-0 bg-slate-950/60 backdrop-blur-sm flex flex-col items-center justify-center text-slate-400 text-xs mono gap-2">
             <svg class="w-8 h-8 text-cyan-400/80" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M13 10V3L4 14h7v7l9-11h-7z"/></svg>
-            Select an anchor and predict to compare paths
+            <span id="canvas-overlay-text">Select an anchor and predict to compare paths</span>
           </div>
         </div>
 
@@ -726,7 +965,7 @@ HTML_PAGE = """<!DOCTYPE html>
           </div>
         </div>
         <p id="mode-label" class="mt-3 text-[11px] text-slate-500 mono">No prediction yet. Metrics are for this selected sample, not aggregate test-set results.</p>
-        <p class="mt-1 text-[10px] text-slate-600">Recorded future and split labels are evaluation targets only. This offline replay is not a live vehicle-control or closed-loop simulation.</p>
+        <p class="mt-1 text-[10px] text-slate-600">Recorded future and split labels are evaluation targets only. The live MetaDrive loop below runs independently and predicts from its own generated-scene camera observations.</p>
 
       </div>
 
@@ -746,11 +985,24 @@ HTML_PAGE = """<!DOCTYPE html>
     let cacheOnly = false;
     let isPlaying = false;
     let playTimer = null;
+    let metaDrivePollTimer = null;
+    let lastMetaDriveFrame = -1;
+    let lastMetaDriveCameraFrame = -1;
+    let metaDriveActive = false;
 
     async function fetchJson(url, options) {
       const response = await fetch(url, options);
       const body = await response.text();
-      if (!response.ok) throw new Error(body || `HTTP ${response.status}`);
+      if (!response.ok) {
+        let message = body || `HTTP ${response.status}`;
+        try {
+          const errorBody = JSON.parse(body);
+          message = errorBody.error || errorBody.message || message;
+        } catch {
+          // Keep the response body as the error text when it is not JSON.
+        }
+        throw new Error(message);
+      }
       try {
         return JSON.parse(body);
       } catch {
@@ -801,18 +1053,134 @@ HTML_PAGE = """<!DOCTYPE html>
           loadScene(Number(event.target.value)).catch(error => showError(`Scene load failed: ${error.message}`));
         });
         document.getElementById('btn-simulate').addEventListener('click', runSimulation);
+        document.getElementById('btn-metadrive-start').addEventListener('click', startMetaDrive);
+        document.getElementById('btn-metadrive-stop').addEventListener('click', stopMetaDrive);
+        document.getElementById('btn-metadrive-random-seed').addEventListener('click', () => {
+          document.getElementById('metadrive-seed').value = String(Math.floor(Math.random() * 1000001));
+        });
         document.getElementById('btn-play').addEventListener('click', togglePlay);
         document.getElementById('frame-slider').addEventListener('input', event => {
           showFrame(Number(event.target.value));
         });
         await loadScene(currentSceneIdx);
+        await refreshMetaDriveStatus();
       } catch (error) {
         showError(`Unable to initialize replay: ${error.message}`);
       }
     }
 
+    function showMetaDriveError(message) {
+      const error = document.getElementById('metadrive-error');
+      error.textContent = message;
+      error.classList.remove('hidden');
+    }
+
+    function updateMetaDriveStatus(status) {
+      const badge = document.getElementById('metadrive-status');
+      metaDriveActive = Boolean(status.active);
+      badge.textContent = String(status.state || 'idle').toUpperCase();
+      badge.className = status.state === 'running'
+        ? 'text-[11px] px-2 py-0.5 rounded-full bg-emerald-950 text-emerald-300 border border-emerald-800 font-semibold uppercase'
+        : status.state === 'error'
+          ? 'text-[11px] px-2 py-0.5 rounded-full bg-rose-950 text-rose-300 border border-rose-800 font-semibold uppercase'
+          : 'text-[11px] px-2 py-0.5 rounded-full bg-slate-800 text-slate-400 border border-slate-700 font-semibold uppercase';
+      document.getElementById('metadrive-telemetry').textContent =
+        `T+${Number(status.elapsed_seconds || 0).toFixed(1)} / ${Number(status.duration_seconds || 0).toFixed(0)} sim s` +
+        ` // ${Number(status.speed_mps || 0).toFixed(2)} m/s // ${Number(status.yaw_rate_rad_s || 0).toFixed(3)} rad/s` +
+        ` // ${Number(status.prediction_count || 0)} replans // ${Number(status.inference_latency_ms || 0).toFixed(0)} ms`;
+      const predictionLabel = document.getElementById('metadrive-prediction');
+      predictionLabel.textContent = status.selected_mode === null || status.selected_mode === undefined
+        ? 'Waiting for first live prediction'
+        : `REPLAN ${status.prediction_count} // mode ${status.selected_mode + 1}/${status.num_modes || 6}` +
+          ` // ${(100 * Number(status.selected_mode_probability || 0)).toFixed(1)}%`;
+      document.getElementById('btn-metadrive-start').disabled = Boolean(status.active);
+      document.getElementById('btn-metadrive-stop').disabled = !status.active;
+      document.getElementById('btn-metadrive-random-seed').disabled = Boolean(status.active);
+      document.getElementById('metadrive-seed').disabled = Boolean(status.active);
+      document.getElementById('metadrive-duration').disabled = Boolean(status.active);
+      document.getElementById('scene-select').disabled = Boolean(status.active);
+      document.getElementById('frame-slider').disabled =
+        Boolean(status.active) || validAnchorFrames.length === 0;
+      document.getElementById('btn-simulate').disabled =
+        Boolean(status.active) || validAnchorFrames.length === 0;
+      if (status.error) showMetaDriveError(status.error);
+    }
+
+    async function refreshMetaDriveStatus() {
+      const status = await fetchJson('/api/metadrive/status');
+      updateMetaDriveStatus(status);
+      if (status.active) {
+        metaDrivePollTimer = setInterval(pollMetaDriveStatus, 200);
+      }
+    }
+
+    async function startMetaDrive() {
+      const button = document.getElementById('btn-metadrive-start');
+      button.disabled = true;
+      document.getElementById('metadrive-error').classList.add('hidden');
+      try {
+        const result = await fetchJson('/api/metadrive/start', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({
+            seed: Number(document.getElementById('metadrive-seed').value),
+            duration_seconds: Number(document.getElementById('metadrive-duration').value)
+          })
+        });
+        updateMetaDriveStatus(result.simulation);
+        if (metaDrivePollTimer !== null) clearInterval(metaDrivePollTimer);
+        metaDrivePollTimer = setInterval(pollMetaDriveStatus, 200);
+        await pollMetaDriveStatus();
+      } catch (error) {
+        showMetaDriveError(error.message);
+        button.disabled = false;
+      }
+    }
+
+    async function stopMetaDrive() {
+      document.getElementById('btn-metadrive-stop').disabled = true;
+      try {
+        const result = await fetchJson('/api/metadrive/stop', {method: 'POST'});
+        updateMetaDriveStatus(result.simulation || {state: 'stopped', active: false});
+        if (result.simulation && result.simulation.active && metaDrivePollTimer === null) {
+          metaDrivePollTimer = setInterval(pollMetaDriveStatus, 200);
+        }
+      } catch (error) {
+        showMetaDriveError(error.message);
+        document.getElementById('btn-metadrive-stop').disabled = false;
+      }
+    }
+
+    async function pollMetaDriveStatus() {
+      try {
+        const status = await fetchJson('/api/metadrive/status');
+        updateMetaDriveStatus(status);
+        if (status.frame >= 0 && status.frame !== lastMetaDriveFrame) {
+          lastMetaDriveFrame = status.frame;
+          const image = document.getElementById('metadrive-frame');
+          image.src = `/api/metadrive/frame.jpg?frame=${status.frame}`;
+          image.classList.remove('hidden');
+          document.getElementById('metadrive-placeholder').classList.add('hidden');
+        }
+        if (status.camera_frame >= 0 && status.camera_frame !== lastMetaDriveCameraFrame) {
+          lastMetaDriveCameraFrame = status.camera_frame;
+          const image = document.getElementById('metadrive-camera-frame');
+          image.src = `/api/metadrive/camera.jpg?frame=${status.camera_frame}`;
+          image.classList.remove('hidden');
+          document.getElementById('metadrive-camera-placeholder').classList.add('hidden');
+        }
+        if (!status.active && metaDrivePollTimer !== null) {
+          clearInterval(metaDrivePollTimer);
+          metaDrivePollTimer = null;
+        }
+      } catch (error) {
+        showMetaDriveError(error.message);
+      }
+    }
+
     async function loadScene(sceneId) {
       stopPlayback();
+      resetMetaDrivePanel();
       const scene = currentScenes.find(item => item.id === sceneId);
       if (!scene) throw new Error(`Unknown scene ${sceneId}`);
       const detail = await fetchJson(`/api/scene/${sceneId}`);
@@ -846,6 +1214,7 @@ HTML_PAGE = """<!DOCTYPE html>
 
     function showFrame(position) {
       if (position < 0 || position >= validAnchorFrames.length) return;
+      resetMetaDrivePanel();
       anchorPosition = position;
       currentFrameIdx = validAnchorFrames[position];
       document.getElementById('frame-slider').value = position;
@@ -889,6 +1258,21 @@ HTML_PAGE = """<!DOCTYPE html>
       playTimer = null;
       document.getElementById('btn-play').innerHTML =
         '<svg class="w-4 h-4" fill="currentColor" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>';
+    }
+
+    function resetMetaDrivePanel() {
+      if (metaDriveActive) return;
+      document.getElementById('metadrive-placeholder').textContent =
+        'Start a generated scene to begin closed-loop prediction and control.';
+      document.getElementById('metadrive-placeholder').classList.remove('hidden');
+      document.getElementById('metadrive-frame').classList.add('hidden');
+      document.getElementById('metadrive-frame').src = '';
+      document.getElementById('metadrive-camera-placeholder').classList.remove('hidden');
+      document.getElementById('metadrive-camera-frame').classList.add('hidden');
+      document.getElementById('metadrive-camera-frame').src = '';
+      document.getElementById('metadrive-prediction').textContent = 'No simulator prediction yet';
+      lastMetaDriveFrame = -1;
+      lastMetaDriveCameraFrame = -1;
     }
 
     async function runSimulation() {
@@ -937,8 +1321,8 @@ HTML_PAGE = """<!DOCTYPE html>
       const origin = [0, 0];
       const paths = [
         ...data.candidate_paths,
-        data.ground_truth_path,
-        data.constant_velocity_path,
+        ...(data.ground_truth_path ? [data.ground_truth_path] : []),
+        ...(data.constant_velocity_path ? [data.constant_velocity_path] : []),
         data.predicted_path,
         ...(data.mean_path ? [data.mean_path] : [])
       ];
@@ -983,8 +1367,8 @@ HTML_PAGE = """<!DOCTYPE html>
         if (index !== data.selected_mode) drawPath(path, '#38bdf8', 1.5, [], 0.35);
       });
       if (data.mean_path) drawPath(data.mean_path, '#94a3b8', 1.8, [4, 5], 0.8);
-      drawPath(data.constant_velocity_path, '#fbbf24', 2, [7, 4], 0.95);
-      drawPath(data.ground_truth_path, '#10b981', 3, [], 1);
+      if (data.constant_velocity_path) drawPath(data.constant_velocity_path, '#fbbf24', 2, [7, 4], 0.95);
+      if (data.ground_truth_path) drawPath(data.ground_truth_path, '#10b981', 3, [], 1);
       drawPath(data.predicted_path, '#fb7185', 3.2, [], 1);
 
       const start = toScreen(origin);
@@ -1017,7 +1401,7 @@ def main():
 
     # Security: Bind strictly to loopback interface 127.0.0.1
     server_address = ("127.0.0.1", args.port)
-    httpd = HTTPServer(server_address, LatentCockpitHandler)
+    httpd = ThreadingHTTPServer(server_address, LatentCockpitHandler)
     print("\n" + "="*65)
     print("  LATENTDRIVE V2 TRAJECTORY REPLAY IS LIVE")
     print("="*65)

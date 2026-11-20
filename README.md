@@ -126,16 +126,43 @@ To prove that predicted dynamics are strictly steered by ego-actions across 5 ev
 
 A standalone, offline V2 trajectory replay using the cached 144-token inputs:
 * **Cache-only by default**: No nuScenes dataset is needed for cached-token predictions. Held-out labels are identified from the official validation scene list; other scenes are marked as split-unknown.
-* **Optional camera replay**: If nuScenes metadata and CAM_FRONT files are available locally, the app adds the image scrubber and train-only mean-path baseline.
+* **Optional camera replay**: If nuScenes metadata and CAM_FRONT files are available locally, the app adds the image scrubber and train-only mean-path baseline. `LATENTDRIVE_NUSCENES_VERSION` can select a smaller metadata version such as `v1.0-mini` independently of the token-cache version; only scenes and timestamps shared with the cache appear.
 * **Physical BEV forecast**: Compare model top-1 and other modes with recorded future waypoints and a past-only constant-velocity baseline; the train-only mean-path baseline is added when camera replay data is present.
 * **Honest metrics**: Per-anchor ADE/FDE in meters and synchronized cached-token model-forward latency. Top-1 is selected by mode logits, never by ground truth.
-* **No encoder needed**: The replay loads cached past tokens and the V2 predictor checkpoint; it does not claim live-camera or closed-loop vehicle simulation.
+* **Live MetaDrive closed loop**: Encode the generated scene's front-camera feed with V-JEPA, predict a 1.5-second trajectory, and replan every 1.0 simulated second while a waypoint tracker drives the car. Camera clips still sample at 0.5-second intervals.
+* **Offline replay stays available**: Cached nuScenes predictions still work without loading the image encoder. Live MetaDrive requires the V-JEPA source and pretrained encoder checkpoint.
 
 Launch cache-only mode from the repo root:
 ```powershell
 .\.venv\Scripts\python.exe .\app.py --port 8050
 ```
 By default, the app reads the token cache and Candidate A checkpoint from `~/latentdrive-artifacts`. Override them with `LATENTDRIVE_TOKEN_CACHE` and `LATENTDRIVE_CHECKPOINT` if stored elsewhere. Set `LATENTDRIVE_DATA_ROOT` to a nuScenes root only to enable camera replay. The app binds to `127.0.0.1`.
+
+To try camera replay with the smaller official nuScenes mini split, download and extract its metadata and sample images, then launch with:
+```powershell
+$env:LATENTDRIVE_DATA_ROOT = "D:\datasets\nuscenes"
+$env:LATENTDRIVE_NUSCENES_VERSION = "v1.0-mini"
+.\.venv\Scripts\python.exe .\app.py --port 8050
+```
+The provided 680-scene cache overlaps with 6 of nuScenes mini's 10 scenes, so only matching scenes and timestamps can show cached predictions alongside camera frames. Metadata without the corresponding `samples\CAM_FRONT` images will not display video.
+
+### Optional MetaDrive generated-scene rollout
+
+MetaDrive generates a road scene with an RGB front camera. The app feeds each rolling eight-frame camera clip through the same pretrained V-JEPA encoder used to create the training tokens, sampling frames every 0.5 simulated seconds. It predicts a 1.5-second path and replans every 1.0 simulated second. A separate waypoint tracker converts each forecast into steering and throttle/brake commands; the scene continues until the episode ends, its duration limit is reached, or you stop it.
+
+The encoder checkpoint defaults to `~/latentdrive-artifacts/checkpoints/vjepa2_1_vitb_dist_vitG_384.pt`. Set `LATENTDRIVE_ENCODER_CHECKPOINT` if it is stored elsewhere. The official V-JEPA source checkout must also be available through `VJEPA2_ROOT` or the repository's existing `vjepa2_official` location.
+
+Install the pinned MetaDrive source revision into the project environment:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r .\requirements-metadrive.txt
+```
+
+Stop any running app process before installing; MetaDrive and nuScenes use OpenCV distributions that share the same `cv2` binaries.
+
+After installation, restart the app. In **Live closed-loop MetaDrive**, choose a scene seed and duration, then click **START LIVE DRIVE**. The UI shows both the generated top-down scene and the live front-camera frames used by V-JEPA. No cached nuScenes anchor or manual prediction step is needed.
+
+This is live visual inference in a simulator, but not a safety-validated control policy. The trajectory model was trained on nuScenes and may be out of distribution on MetaDrive's generated images; the waypoint tracker does not provide collision avoidance. The cached replay and recorded nuScenes camera viewer remain independent and usable without MetaDrive.
 
 ---
 
